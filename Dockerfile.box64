@@ -1,0 +1,175 @@
+# Use box64 to run x86_64 EXI-AI Dolphin on ARM64
+# box64 handles JIT translation much better than QEMU
+
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install dependencies and box64
+RUN apt-get update && apt-get install -y \
+    wget curl git cmake build-essential \
+    squashfs-tools \
+    # Runtime libs for Dolphin (native ARM64)
+    libgl1-mesa-glx libgl1-mesa-dri \
+    libasound2 libpulse0 \
+    libusb-1.0-0 libevdev2 \
+    libgtk-3-0 libglib2.0-0 \
+    libxrandr2 libxinerama1 libxcursor1 libxi6 \
+    libegl1-mesa libgbm1 \
+    libx11-6 libxext6 libxfixes3 \
+    # For headless
+    xvfb mesa-utils \
+    # Python
+    software-properties-common \
+    ca-certificates \
+    && add-apt-repository -y ppa:deadsnakes/ppa \
+    && apt-get update \
+    && apt-get install -y python3.11 python3.11-venv python3.11-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build and install box64 from source
+WORKDIR /opt/build
+RUN git clone https://github.com/ptitSeb/box64.git && \
+    cd box64 && \
+    mkdir build && cd build && \
+    cmake .. -DARM_DYNAREC=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo && \
+    make -j$(nproc) && \
+    make install && \
+    ldconfig
+
+# Download official vladfi1 EXI-AI release
+WORKDIR /opt/slippi
+RUN wget -q https://github.com/vladfi1/slippi-Ishiiruka/releases/download/exi-ai-0.2.0/Slippi_Online-x86_64-ExiAI.AppImage -O Slippi_EXI_AI.AppImage && \
+    # Find SquashFS offset and extract without executing
+    offset=$(LC_ALL=C grep -aob 'hsqs' Slippi_EXI_AI.AppImage | awk -F: '$1 > 100000 {print $1; exit}') && \
+    echo "Found SquashFS at offset: $offset" && \
+    tail -c +$((offset + 1)) Slippi_EXI_AI.AppImage > squashfs.img && \
+    unsquashfs -d netplay squashfs.img && \
+    rm Slippi_EXI_AI.AppImage squashfs.img && \
+    ls -la netplay/ && \
+    ls -la netplay/usr/bin/ && \
+    # Create wrapper that uses box64 and sets up Null video backend
+    printf '#!/bin/bash\n\
+set -x\n\
+export BOX64_LD_LIBRARY_PATH=/opt/slippi/netplay/usr/lib\n\
+export BOX64_DYNAREC=1\n\
+export BOX64_LOG=1\n\
+\n\
+echo "=== Dolphin Wrapper ===" \n\
+echo "Args: $@" \n\
+\n\
+# Check if ISO exists\n\
+ISO_PATH=""\n\
+for ARG in "$@"; do\n\
+    if [[ "$ARG" == *.iso ]]; then\n\
+        ISO_PATH="$ARG"\n\
+        if [ -f "$ARG" ]; then\n\
+            echo "ISO found: $ARG ($(ls -la \"$ARG\"))"\n\
+        else\n\
+            echo "ERROR: ISO not found: $ARG"\n\
+            ls -la /roms/ 2>/dev/null || echo "No /roms directory"\n\
+        fi\n\
+    fi\n\
+done\n\
+\n\
+# Find -u argument (user directory) and create config there\n\
+USER_DIR=""\n\
+PREV=""\n\
+for ARG in "$@"; do\n\
+    if [ "$PREV" = "-u" ]; then\n\
+        USER_DIR="$ARG"\n\
+        break\n\
+    fi\n\
+    PREV="$ARG"\n\
+done\n\
+\n\
+echo "User dir: $USER_DIR"\n\
+\n\
+if [ -n "$USER_DIR" ]; then\n\
+    mkdir -p "$USER_DIR/Config"\n\
+    mkdir -p "$USER_DIR/Logs"\n\
+    # Enable logging\n\
+    cat > "$USER_DIR/Config/Logger.ini" << EOFLOG\n\
+[Options]\n\
+WriteToFile = True\n\
+WriteToConsole = True\n\
+Verbosity = 2\n\
+EOFLOG\n\
+    # Main config - enable EXI, Null backend, disable panic handlers\n\
+    cat > "$USER_DIR/Config/Dolphin.ini" << EOFCONF\n\
+[Core]\n\
+GFXBackend = Null\n\
+EnableCheats = True\n\
+SlippiEnableSpectator = False\n\
+SlippiSpectatorLocalPort = 51441\n\
+BlockingPipes = True\n\
+[Display]\n\
+Fullscreen = False\n\
+RenderToMain = False\n\
+[General]\n\
+ShowLag = False\n\
+ShowFrameCount = False\n\
+[Interface]\n\
+UsePanicHandlers = False\n\
+OnScreenDisplayMessages = False\n\
+EOFCONF\n\
+    echo "Created config:"\n\
+    cat "$USER_DIR/Config/Dolphin.ini"\n\
+    # Also copy Sys folder if needed\n\
+    if [ -d /opt/slippi/netplay/usr/share/dolphin-emu/sys ]; then\n\
+        cp -rn /opt/slippi/netplay/usr/share/dolphin-emu/sys/* "$USER_DIR/../Sys/" 2>/dev/null || true\n\
+    fi\n\
+fi\n\
+\n\
+echo "Running: box64 /opt/slippi/netplay/usr/bin/dolphin-emu $@"\n\
+echo "Checking Sys folder:"\n\
+ls -la /opt/slippi/netplay/usr/share/dolphin-emu/sys/ 2>/dev/null | head -5 || echo "No sys folder"\n\
+echo ""\n\
+box64 /opt/slippi/netplay/usr/bin/dolphin-emu "$@" 2>&1\n\
+EXIT_CODE=$?\n\
+echo ""\n\
+echo "Dolphin exited with code: $EXIT_CODE"\n\
+if [ -n "$USER_DIR" ] && [ -d "$USER_DIR/Logs" ]; then\n\
+    echo "=== Dolphin Logs ==="\n\
+    cat "$USER_DIR/Logs/"* 2>/dev/null || echo "No logs"\n\
+fi\n\
+exit $EXIT_CODE\n' > /opt/slippi/netplay/dolphin-wrapper && \
+    chmod +x /opt/slippi/netplay/dolphin-wrapper && \
+    ln -sf /opt/slippi/netplay/dolphin-wrapper /opt/slippi/netplay/dolphin-emu && \
+    ln -sf /opt/slippi/netplay/dolphin-wrapper /opt/slippi/netplay/Slippi_Online-x86_64.AppImage && \
+    mkdir -p /root/.config/SlippiOnline/Config && \
+    # Configure Dolphin for headless with Null video backend and disable panic handlers
+    printf '[Core]\nGFXBackend = Null\nEnableCheats = True\nBlockingPipes = True\n[Display]\nFullscreen = False\nRenderToMain = False\n[Interface]\nUsePanicHandlers = False\nOnScreenDisplayMessages = False\n' > /root/.config/SlippiOnline/Config/Dolphin.ini
+
+# Set up Python virtual environment with libmelee
+RUN python3.11 -m venv /opt/meleeenv && \
+    . /opt/meleeenv/bin/activate && \
+    pip install --upgrade pip && \
+    pip install numpy && \
+    pip install git+https://github.com/vladfi1/libmelee.git@v0.43.0
+
+# Environment variables
+ENV VIRTUAL_ENV=/opt/meleeenv
+ENV PATH="$VIRTUAL_ENV/bin:/opt/slippi/netplay:$PATH"
+ENV DOLPHIN_PATH="/opt/slippi/netplay"
+ENV DISPLAY=:99
+# box64 settings for best JIT performance
+ENV BOX64_DYNAREC=1
+ENV BOX64_DYNAREC_STRONGMEM=1
+ENV BOX64_LOG=1
+ENV BOX64_LD_LIBRARY_PATH="/opt/slippi/netplay/usr/lib"
+ENV LD_LIBRARY_PATH="/opt/slippi/netplay/usr/lib:$LD_LIBRARY_PATH"
+
+# Install smashgym
+WORKDIR /workspace
+COPY . /workspace/
+RUN . /opt/meleeenv/bin/activate && pip install -e .
+
+# Entrypoint starts Xvfb
+RUN printf '#!/bin/bash\n\
+Xvfb :99 -screen 0 1024x768x24 &\n\
+sleep 1\n\
+exec "$@"\n' > /entrypoint.sh && chmod +x /entrypoint.sh
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["/bin/bash"]

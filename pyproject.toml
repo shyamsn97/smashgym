@@ -3,13 +3,19 @@
 
 [project]
 name = "smashgym"
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 readme = "README.md"
 version = "0.0.0"
 authors = [
     { name = "Shyam Sudhakaran", email = "shyamsnair@protonmail.com" }
 ]
 dependencies = [
+    "melee @ git+https://github.com/vladfi1/libmelee.git@v0.43.0",
+    "fancyflags",
+    "portpicker",
+    "fastapi",
+    "uvicorn[standard]",
+    "numpy",
 ]
 [project.optional-dependencies]
 dev = [

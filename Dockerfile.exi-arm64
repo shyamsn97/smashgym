@@ -1,0 +1,114 @@
+# Build EXI-AI Dolphin natively for ARM64
+# This avoids JIT issues that occur under x86_64 emulation
+
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y \
+    build-essential cmake git pkg-config \
+    # Rust (required for newer Slippi builds)
+    curl \
+    # Dolphin dependencies
+    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+    libusb-1.0-0-dev libevdev-dev libxi-dev \
+    libpulse-dev libasound2-dev \
+    libgl1-mesa-dev libglu1-mesa-dev \
+    libxrandr-dev libxext-dev \
+    libfmt-dev libpugixml-dev \
+    libminiupnpc-dev libmbedtls-dev libcurl4-openssl-dev \
+    libsfml-dev libbluetooth-dev liblzo2-dev libzstd-dev \
+    qtbase5-dev qtbase5-private-dev \
+    libhidapi-dev libsystemd-dev \
+    libxxhash-dev libpng-dev \
+    libsdl2-dev \
+    # GTK3 and wxWidgets for UI (even if we don't use it)
+    libgtk-3-dev libwxgtk3.0-gtk3-dev \
+    # Runtime deps
+    xvfb mesa-utils \
+    software-properties-common \
+    ca-certificates \
+    && add-apt-repository -y ppa:deadsnakes/ppa \
+    && apt-get update \
+    && apt-get install -y python3.11 python3.11-venv python3.11-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Rust nightly (required for edition2024)
+ENV RUSTUP_HOME=/usr/local/rustup
+ENV CARGO_HOME=/usr/local/cargo
+ENV PATH=/usr/local/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly && \
+    rustc --version && cargo --version
+
+# Clone and build official Slippi Dolphin (better ARM64 support)
+WORKDIR /opt/build
+RUN git clone --depth 1 https://github.com/project-slippi/Ishiiruka.git && \
+    cd Ishiiruka && \
+    git submodule update --init --recursive
+
+# Fix ARM64 build - force using x86/generic code paths (ARM64 code is broken in Slippi)
+# Patch CMakeLists.txt to treat ARM64 as generic (not _M_ARM_64)
+RUN sed -i 's/elseif(_M_ARM_64)/elseif(FALSE)  # Disabled: ARM64 code is broken/' \
+    /opt/build/Ishiiruka/Source/Core/VideoCommon/CMakeLists.txt && \
+    sed -i 's/if(_M_ARM_64)/if(FALSE)  # Disabled: ARM64 code is broken/' \
+    /opt/build/Ishiiruka/Source/Core/Common/CMakeLists.txt && \
+    sed -i 's/elseif(_M_ARM_64)/elseif(FALSE)/' \
+    /opt/build/Ishiiruka/Source/Core/Common/CMakeLists.txt
+
+# Use generic texture decoder
+RUN cp /opt/build/Ishiiruka/Source/Core/VideoCommon/GenericTextureDecoder.cpp \
+       /opt/build/Ishiiruka/Source/Core/VideoCommon/TextureDecoder_Generic.cpp
+
+WORKDIR /opt/build/Ishiiruka/build
+RUN cmake .. \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DLINUX_LOCAL_DEV=ON \
+    -D_M_ARM_64=OFF && \
+    make dolphin-emu -j$(nproc)
+
+# Install to netplay directory (libmelee expects this path structure)
+RUN mkdir -p /opt/slippi/netplay && \
+    cp Binaries/dolphin-emu /opt/slippi/netplay/ && \
+    cp -r ../Data/Sys /opt/slippi/netplay/ && \
+    cp /opt/slippi/netplay/dolphin-emu /opt/slippi/netplay/Slippi_Online-x86_64.AppImage && \
+    chmod +x /opt/slippi/netplay/*
+
+# Set up Python 3.11 virtual environment
+RUN python3.11 -m venv /opt/meleeenv && \
+    . /opt/meleeenv/bin/activate && \
+    pip install --upgrade pip && \
+    pip install numpy && \
+    pip install git+https://github.com/vladfi1/libmelee.git@v0.43.0
+
+# Environment variables
+ENV VIRTUAL_ENV=/opt/meleeenv
+ENV PATH="$VIRTUAL_ENV/bin:/opt/slippi/netplay:$PATH"
+ENV DOLPHIN_PATH="/opt/slippi/netplay"
+ENV DISPLAY=:99
+
+# Install smashgym
+WORKDIR /workspace
+COPY . /workspace/
+RUN . /opt/meleeenv/bin/activate && pip install -e .
+
+# Entrypoint starts Xvfb
+RUN printf '#!/bin/bash\n\
+Xvfb :99 -screen 0 1024x768x24 &\n\
+sleep 1\n\
+\n\
+# Configure Dolphin\n\
+mkdir -p /root/.config/dolphin-emu/Config\n\
+cat > /root/.config/dolphin-emu/Config/Dolphin.ini << EOF\n\
+[Core]\n\
+GFXBackend = Null\n\
+\n\
+[Display]\n\
+Fullscreen = False\n\
+RenderToMain = False\n\
+EOF\n\
+\n\
+exec "$@"\n' > /entrypoint.sh && chmod +x /entrypoint.sh
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["/bin/bash"]

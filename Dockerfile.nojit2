@@ -1,0 +1,84 @@
+# JIT-less Dolphin build for ARM64 emulation compatibility
+# Uses ENABLE_GENERIC=ON to build interpreter-only (no JIT memory issues)
+
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y \
+    build-essential cmake git pkg-config \
+    # Dolphin dependencies
+    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+    libusb-1.0-0-dev libevdev-dev libxi-dev \
+    libpulse-dev libasound2-dev \
+    libgl1-mesa-dev libglu1-mesa-dev \
+    libxrandr-dev libxext-dev \
+    libfmt-dev libpugixml-dev \
+    libminiupnpc-dev libmbedtls-dev libcurl4-openssl-dev \
+    libsfml-dev libbluetooth-dev liblzo2-dev libzstd-dev \
+    qtbase5-dev qtbase5-private-dev \
+    libhidapi-dev libsystemd-dev \
+    libxxhash-dev libpng-dev \
+    libsdl2-dev \
+    # GTK for WX
+    libgtk-3-dev libwxgtk3.0-gtk3-dev \
+    # Runtime deps
+    xvfb mesa-utils \
+    # Python
+    software-properties-common \
+    ca-certificates \
+    && add-apt-repository -y ppa:deadsnakes/ppa \
+    && apt-get update \
+    && apt-get install -y python3.11 python3.11-venv python3.11-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Clone Slippi Dolphin
+WORKDIR /opt/build
+RUN git clone --depth 1 https://github.com/project-slippi/Ishiiruka.git && \
+    cd Ishiiruka && \
+    git submodule update --init --recursive
+
+WORKDIR /opt/build/Ishiiruka/build
+# Build with ENABLE_GENERIC=ON for JIT-less interpreter-only build
+RUN cmake .. \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DENABLE_GENERIC=ON \
+    -DLINUX_LOCAL_DEV=ON 2>&1 | tee /tmp/cmake.log || (cat /tmp/cmake.log && exit 1)
+
+RUN make dolphin-emu -j$(nproc) 2>&1 | tee /tmp/build.log || (tail -100 /tmp/build.log && exit 1)
+
+# Install to netplay directory (libmelee expects "netplay" in path)
+RUN mkdir -p /opt/slippi/netplay && \
+    ls -la Binaries/ && \
+    cp Binaries/dolphin-emu /opt/slippi/netplay/ && \
+    cp -r ../Data/Sys /opt/slippi/netplay/ && \
+    # Create symlinks for libmelee compatibility
+    ln -s /opt/slippi/netplay/dolphin-emu /opt/slippi/netplay/Slippi_Online-x86_64.AppImage
+
+# Set up Python virtual environment with libmelee
+RUN python3.11 -m venv /opt/meleeenv && \
+    . /opt/meleeenv/bin/activate && \
+    pip install --upgrade pip && \
+    pip install numpy && \
+    pip install git+https://github.com/vladfi1/libmelee.git@v0.43.0
+
+# Environment variables
+ENV VIRTUAL_ENV=/opt/meleeenv
+ENV PATH="$VIRTUAL_ENV/bin:/opt/slippi/netplay:$PATH"
+ENV DOLPHIN_PATH="/opt/slippi/netplay"
+ENV DISPLAY=:99
+
+# Install smashgym
+WORKDIR /workspace
+COPY . /workspace/
+RUN . /opt/meleeenv/bin/activate && pip install -e .
+
+# Entrypoint starts Xvfb
+RUN printf '#!/bin/bash\n\
+Xvfb :99 -screen 0 1024x768x24 &\n\
+sleep 1\n\
+exec "$@"\n' > /entrypoint.sh && chmod +x /entrypoint.sh
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["/bin/bash"]
