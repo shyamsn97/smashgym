@@ -16,7 +16,7 @@ dependencies = [
     "fastapi",
     "uvicorn[standard]",
     "numpy",
+    "py-slippi",
 ]
 [project.optional-dependencies]
-dev = [
-]
+dev = []

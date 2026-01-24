@@ -1,10 +1,50 @@
-from typing import Optional
+import importlib.util
+import uuid
+from typing import Optional, Union
 
 import melee
 
-from smashgym.agent import Controller
+from smashgym.agent import Controller, MeleeAgent
 from smashgym.dolphin import AI, Dolphin
-from smashgym.models import PlayerState
+from smashgym.models import MatchResult, PlayerState
+
+
+def load_agent_module(
+    code: str,
+    module_name: str,
+    start_tag: str = "# START-BLOCK",
+    end_tag: str = "# END-BLOCK",
+    language: str = "python",
+) -> type:
+    """
+    Dynamically load agent code as a module.
+
+    Extracts code from markdown format:
+        # START-BLOCK
+        ```python
+        import ...
+        class Agent:
+            ...
+        ```
+        # END-BLOCK
+    """
+    import re
+
+    # Extract content between start and end tags
+    if start_tag in code and end_tag in code:
+        start_idx = code.index(start_tag) + len(start_tag)
+        end_idx = code.index(end_tag)
+        code = code[start_idx:end_idx].strip()
+
+    # Extract code from markdown code block ```python ... ```
+    match = re.search(rf"```(?:{language})?\s*\n(.*?)```", code, re.DOTALL)
+    if match:
+        code = match.group(1)
+
+    spec = importlib.util.spec_from_loader(module_name, loader=None)
+    module = importlib.util.module_from_spec(spec)
+    exec(code, module.__dict__)
+    return module
 
 
 class DolphinRunner:
@@ -117,3 +157,93 @@ class DolphinRunner:
         if player1_win and player2_win:
             winner = 0
         return done, winner
+
+    def run_match(
+        self,
+        agent1: Union[MeleeAgent, str],
+        agent2: Optional[Union[MeleeAgent, str]] = None,
+        agent1_class_name: str = "Agent",
+        agent2_class_name: str = "Agent",
+        max_frames: Optional[int] = None,
+    ) -> MatchResult:
+        """
+        Run a full match with the given agents.
+
+        Args:
+            agent1: First agent - either a MeleeAgent instance or Python code string
+            agent2: Second agent - either a MeleeAgent instance, Python code string,
+                    or None for CPU opponent
+            agent1_class_name: Class name to load if agent1 is a code string
+            agent2_class_name: Class name to load if agent2 is a code string
+            max_frames: Override max frames for this match (uses instance default if None)
+
+        Returns:
+            dict with keys: frames_played, winner, p1_damage_dealt, p2_damage_dealt
+        """
+        # Override max_frames if provided
+        if max_frames is not None:
+            self.max_frames = max_frames
+        result = MatchResult(
+            frames_played=0,
+            winner=None,
+            p1_damage_dealt=0.0,
+            p2_damage_dealt=0.0,
+        )
+
+        try:
+            # Load agents from code strings if needed
+            job_id = str(uuid.uuid4())[:8]
+
+            if isinstance(agent1, str):
+                module1 = load_agent_module(agent1, f"agent1_{job_id}")
+                Agent1Class = getattr(module1, agent1_class_name)
+                agent1 = Agent1Class()
+
+            if isinstance(agent2, str):
+                module2 = load_agent_module(agent2, f"agent2_{job_id}")
+                Agent2Class = getattr(module2, agent2_class_name)
+                agent2 = Agent2Class()
+
+            # Reset environment
+            char2 = agent2.character if agent2 else "FOX"
+            states, controllers = self.reset(agent1.character, char2)
+            controller1 = controllers[1]
+            controller2 = controllers[2]
+
+            prev_damage = {1: 0.0, 2: 0.0}
+
+            # Run match loop
+            while True:
+                states, done, winner = self.step()
+                if done or states is None:
+                    break
+
+                result.frames_played += 1
+                p1, p2 = states[1], states[2]
+
+                # Track damage
+                if p2.percent > prev_damage[2]:
+                    result.p1_damage_dealt += p2.percent - prev_damage[2]
+                if p1.percent > prev_damage[1]:
+                    result.p2_damage_dealt += p1.percent - prev_damage[1]
+                prev_damage[1], prev_damage[2] = p1.percent, p2.percent
+
+                # Run agents
+                agent1.act(p1, p2, controller1)
+                if agent2 is not None:
+                    agent2.act(p2, p1, controller2)
+                controller1.flush()
+                if agent2 is not None:
+                    controller2.flush()
+
+            result.winner = winner if winner else None
+
+        finally:
+            # Clean up Dolphin process
+            if hasattr(self, "console") and self.console is not None:
+                try:
+                    self.console.stop()
+                except Exception:
+                    pass
+
+        return result

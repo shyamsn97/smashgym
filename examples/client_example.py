@@ -2,22 +2,33 @@
 """
 Example client for the SmashGym Agent Server.
 
+Compares sync vs async execution for 12 matches.
+
 Usage:
-    # First, start the server:
-    docker-compose up server
+    # First deploy the server:
+    modal deploy scripts/deploy_modal.py
     
     # Then run this client:
     python examples/client_example.py
+
+    # Or run locally:
+    uvicorn smashgym.server:app --reload
+    python examples/client_example.py --local
 """
 
+import asyncio
+import sys
 import time
 
+import httpx
 import requests
 
 SERVER_URL = "https://jesterlabs--smashgym-server.modal.run"
 
 
 RANDOM_AGENT = '''
+# START-BLOCK
+```python
 import random
 from smashgym.agent import MeleeAgent
 from smashgym.models import DIRECTION, Button
@@ -37,10 +48,14 @@ class Agent(MeleeAgent):
             controller.press_with_direction(x_dir, DIRECTION.NEUTRAL, Button.B)
         else:
             controller.tilt_main_stick(x_dir, DIRECTION.NEUTRAL)
+```
+# END-BLOCK
 '''
 
 
 AGGRESSIVE_AGENT = '''
+# START-BLOCK
+```python
 import random
 from smashgym.agent import MeleeAgent
 from smashgym.models import DIRECTION, Button
@@ -62,137 +77,104 @@ class Agent(MeleeAgent):
             controller.press_with_direction(x_dir, DIRECTION.NEUTRAL, button)
         else:
             controller.tilt_main_stick(x_dir, DIRECTION.NEUTRAL)
+```
+# END-BLOCK
 '''
 
-
-def submit_agent(code: str = RANDOM_AGENT, character: str = "FOX", num_frames: int = 1800):
-    """Submit an agent to fight against CPU."""
-    response = requests.post(
-        f"{SERVER_URL}/submit",
-        json={
-            "code": code,
-            "agent_class_name": "Agent",
-            "character": character,
-            "opponent_character": "FOX",
-            "stage": "FINAL_DESTINATION",
-            "num_frames": num_frames,
-            "stocks": 1,
-            "save_replay": False,
-        },
-    )
-    return response.json()
+MATCH_CONFIG = {
+    "agent1_code": RANDOM_AGENT,
+    "agent1_class_name": "Agent",
+    "agent2_code": AGGRESSIVE_AGENT,
+    "agent2_class_name": "Agent",
+    "stage": "FINAL_DESTINATION",
+    "num_frames": 600,  # Short matches for timing test
+    "stocks": 1,
+    "headless": True,
+    "enable_ffw": True,
+}
 
 
-def submit_match(
-    agent1_code: str = RANDOM_AGENT,
-    agent2_code: str = AGGRESSIVE_AGENT,
-    num_frames: int = 1800,
-    stocks: int = 1,
-    save_replay: bool = True,
-    replay_dir: str = "/data/replays",
-):
-    """Submit an agent vs agent match (async with job polling)."""
-    response = requests.post(
-        f"{SERVER_URL}/match",
-        json={
-            "agent1_code": agent1_code,
-            "agent1_class_name": "Agent",
-            "agent2_code": agent2_code,
-            "agent2_class_name": "Agent",
-            "agent1_character": "FOX",
-            "agent2_character": "FALCO",
-            "stage": "BATTLEFIELD",
-            "num_frames": num_frames,
-            "stocks": stocks,
-            "save_replay": save_replay,
-            "replay_dir": replay_dir,
-            "headless": True,
-            "emulation_speed": 1.0,
-            "enable_ffw": True,
-        },
-    )
-    return response.json()
+def run_sync(url: str, n: int = 16) -> float:
+    """Run n matches synchronously, return total time."""
+    print(f"\n{'='*50}")
+    print(f"SYNC: Running {n} matches sequentially")
+    print('='*50)
+    
+    start = time.perf_counter()
+    
+    for i in range(n):
+        t0 = time.perf_counter()
+        response = requests.post(f"{url}/match", json=MATCH_CONFIG, timeout=300)
+        result = response.json()
+        elapsed = time.perf_counter() - t0
+        winner = result.get("winner")
+        print(f"  Match {i+1:2d}: {elapsed:5.2f}s | Winner: P{winner}" if winner else f"  Match {i+1:2d}: {elapsed:5.2f}s | Draw")
+    
+    total = time.perf_counter() - start
+    print(f"\nSync total: {total:.2f}s ({total/n:.2f}s avg)")
+    return total
 
 
-def run_match(
-    agent1_code: str = RANDOM_AGENT,
-    agent2_code: str = AGGRESSIVE_AGENT,
-    num_frames: int = 1800,
-    stocks: int = 1,
-    save_replay: bool = True,
-    replay_dir: str = "/data/replays",
-):
-    """Run a match synchronously - better for serverless (Modal)."""
-    response = requests.post(
-        f"{SERVER_URL}/match/sync",
-        json={
-            "agent1_code": agent1_code,
-            "agent1_class_name": "Agent",
-            "agent2_code": agent2_code,
-            "agent2_class_name": "Agent",
-            "agent1_character": "FOX",
-            "agent2_character": "FALCO",
-            "stage": "BATTLEFIELD",
-            "num_frames": num_frames,
-            "stocks": stocks,
-            "save_replay": save_replay,
-            "replay_dir": replay_dir,
-            "headless": True,
-            "emulation_speed": 0,  # Max speed
-            "enable_ffw": True,
-        },
-        timeout=300,  # 5 min timeout for long matches
-    )
-    return response.json()
+async def run_async(url: str, n: int = 16) -> float:
+    """Run n matches asynchronously, return total time."""
+    print(f"\n{'='*50}")
+    print(f"ASYNC: Running {n} matches concurrently")
+    print('='*50)
+    
+    async def run_one(client: httpx.AsyncClient, i: int) -> dict:
+        t0 = time.perf_counter()
+        response = await client.post("/match", json=MATCH_CONFIG, timeout=300.0)
+        elapsed = time.perf_counter() - t0
+        result = response.json()
+        result["_match_id"] = i
+        result["_elapsed"] = elapsed
+        return result
+    
+    start = time.perf_counter()
+    
+    async with httpx.AsyncClient(base_url=url) as client:
+        tasks = [run_one(client, i) for i in range(n)]
+        results = await asyncio.gather(*tasks)
+    
+    total = time.perf_counter() - start
+    
+    for r in sorted(results, key=lambda x: x["_match_id"]):
+        i = r["_match_id"]
+        elapsed = r["_elapsed"]
+        winner = r.get("winner")
+        print(f"  Match {i+1:2d}: {elapsed:5.2f}s | Winner: P{winner}" if winner else f"  Match {i+1:2d}: {elapsed:5.2f}s | Draw")
+    
+    print(f"\nAsync total: {total:.2f}s (all concurrent)")
+    return total
 
 
-def get_job_status(job_id: str):
-    """Get the status of a job."""
-    response = requests.get(f"{SERVER_URL}/job/{job_id}")
-    return response.json()
-
-
-def wait_for_job(job_id: str, timeout: int = 300):
-    """Wait for a job to complete."""
-    start = time.time()
-    while time.time() - start < timeout:
-        status = get_job_status(job_id)
-        if status["status"] in ["completed", "failed", "cancelled"]:
-            return status
-        print(f"Job {job_id[:8]}... status: {status['status']}")
-        time.sleep(2)
-    raise TimeoutError(f"Job {job_id} did not complete in {timeout}s")
-
-
-def main():
-    # Check server health
-    print("Checking server health...")
+async def main():
+    url = "http://localhost:8000" if "--local" in sys.argv else SERVER_URL
+    n = 16
+    
+    # Health check
+    print(f"Connecting to {url}...")
     try:
-        health = requests.get(f"{SERVER_URL}/health").json()
-        print(f"Server healthy: {health['workers']} workers available")
+        health = requests.get(f"{url}/health", timeout=10).json()
+        print(f"Server healthy: {health}")
     except requests.exceptions.ConnectionError:
-        print(f"ERROR: Cannot connect to server at {SERVER_URL}")
-        print("Make sure to start the server first: docker-compose up server")
+        print(f"ERROR: Cannot connect to {url}")
         return
 
-    print("\n" + "=" * 50)
-    print("Agent vs Agent Match (sync)")
-    print("=" * 50)
-
-    print("Running match...")
-    result = run_match(RANDOM_AGENT, AGGRESSIVE_AGENT, num_frames=1800)
-    print(f"\nResult: {result['status']}")
-    if result.get("result"):
-        r = result["result"]
-        print(f"  Frames played: {r.get('frames_played', 0)}")
-        print(f"  Agent1 damage: {r.get('p1_damage_dealt', 0):.1f}%")
-        print(f"  Agent2 damage: {r.get('p2_damage_dealt', 0):.1f}%")
-        print(f"  Winner: P{r.get('winner')}" if r.get('winner') else "  Winner: Draw")
-    if result.get("result", {}).get("error"):
-        print(f"  Error: {result['result']['error']}")
-    if result.get("result", {}).get("traceback"):
-        print(f"\nTraceback:\n{result['result']['traceback']}")
+    # Run sync
+    sync_time = run_sync(url, n)
+    
+    # Run async
+    async_time = await run_async(url, n)
+    
+    # Compare
+    print(f"\n{'='*50}")
+    print("COMPARISON")
+    print('='*50)
+    print(f"  Sync:  {sync_time:.2f}s")
+    print(f"  Async: {async_time:.2f}s")
+    print(f"  Speedup: {sync_time/async_time:.1f}x faster with async")
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

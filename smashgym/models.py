@@ -153,3 +153,12 @@ class PlayerState(BaseModel):
                 gamestate.players[player_id].ecb_bottom[1],
             ),
         )
+
+
+class MatchResult(BaseModel):
+    frames_played: int
+    winner: int | None
+    p1_damage_dealt: float
+    p2_damage_dealt: float
+    error: str | None = None
+    traceback: str | None = None

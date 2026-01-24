@@ -2,7 +2,7 @@
 SmashGym Modal Deployment
 
 Deploy:  modal deploy scripts/deploy_modal.py
-Upload:  modal run scripts/deploy_modal.py --action upload
+Upload:  modal volume put smashgym-data /path/to/melee.iso melee.iso
 
 Then call from anywhere: python examples/client_example.py
 
@@ -11,12 +11,10 @@ https://github.com/vladfi1/libmelee
 """
 
 import modal
-from pathlib import Path
 
 # Config
 SLIPPI_URL = "https://github.com/vladfi1/slippi-Ishiiruka/releases/download/exi-ai-0.2.0/Slippi_Online-x86_64-ExiAI.AppImage"
 LIBMELEE = "git+https://github.com/vladfi1/libmelee.git@v0.43.0"
-ISO_PATH = "/Users/shyam/roms/Super Smash Bros. Melee (USA) (En,Ja) (v1.02).iso"
 
 # Build image with Dolphin EXI-AI (needs Ubuntu 22.04+ for glibc 2.35)
 image = (
@@ -58,23 +56,23 @@ app = modal.App("smashgym")
 volume = modal.Volume.from_name("smashgym-data", create_if_missing=True)
 
 
-@app.function(image=image, volumes={"/data": volume}, cpu=16, memory=8192, timeout=3600)
+@app.function(image=image, volumes={"/data": volume}, cpu=32, memory=8192, timeout=3600)
 @modal.asgi_app()
 def server():
     """FastAPI server for running Melee matches."""
-    import os, subprocess
-    volume.reload()  # Pick up any new files uploaded to volume
-    subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1024x768x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    os.environ.update({"ISO_PATH": "/data/melee.iso", "DOLPHIN_PATH": "/opt/slippi/netplay"})
+    import os
+    import subprocess
+
+    volume.reload()
+    subprocess.Popen(
+        ["Xvfb", ":99", "-screen", "0", "1024x768x24"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.environ.update({
+        "ISO_PATH": "/data/melee.iso",
+        "DOLPHIN_PATH": "/opt/slippi/netplay",
+    })
+
     from smashgym.server import app as fastapi_app
     return fastapi_app
-
-# @app.local_entrypoint()
-# def main(action: str = "help", iso_url: str = ""):
-#     """CLI: upload ISO to Modal volume"""
-#     else:
-#         print("Deploy:  modal deploy scripts/deploy_modal.py")
-#         print("Upload:  modal volume put smashgym-data /path/to/melee.iso melee.iso")
-#         print("   or:   modal run scripts/deploy_modal.py --action upload --iso-url 'https://...'")
-#         print("")
-#         print("Then call from anywhere: python examples/client_example.py")
