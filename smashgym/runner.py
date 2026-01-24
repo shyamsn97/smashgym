@@ -15,9 +15,9 @@ def load_agent_module(
     start_tag: str = "# START-BLOCK",
     end_tag: str = "# END-BLOCK",
     language: str = "python",
-) -> type:
+) -> type[MeleeAgent]:
     """
-    Dynamically load agent code as a module.
+    Dynamically load agent code and return the MeleeAgent subclass.
 
     Extracts code from markdown format:
     # START-BLOCK
@@ -28,6 +28,7 @@ def load_agent_module(
     ```
     # END-BLOCK
     """
+    import inspect
     import re
 
     # Extract content between start and end tags (handles whitespace/indentation)
@@ -44,7 +45,13 @@ def load_agent_module(
     spec = importlib.util.spec_from_loader(module_name, loader=None)
     module = importlib.util.module_from_spec(spec)
     exec(code, module.__dict__)
-    return module
+
+    # Find the MeleeAgent subclass
+    for name, obj in inspect.getmembers(module, inspect.isclass):
+        if issubclass(obj, MeleeAgent) and obj is not MeleeAgent:
+            return obj
+
+    raise ValueError("No MeleeAgent subclass found in code")
 
 
 class DolphinRunner:
@@ -162,8 +169,6 @@ class DolphinRunner:
         self,
         agent1: Union[MeleeAgent, str],
         agent2: Optional[Union[MeleeAgent, str]] = None,
-        agent1_class_name: str = "Agent",
-        agent2_class_name: str = "Agent",
         max_frames: Optional[int] = None,
     ) -> MatchResult:
         """
@@ -173,8 +178,6 @@ class DolphinRunner:
             agent1: First agent - either a MeleeAgent instance or Python code string
             agent2: Second agent - either a MeleeAgent instance, Python code string,
                     or None for CPU opponent
-            agent1_class_name: Class name to load if agent1 is a code string
-            agent2_class_name: Class name to load if agent2 is a code string
             max_frames: Override max frames for this match (uses instance default if None)
 
         Returns:
@@ -195,13 +198,11 @@ class DolphinRunner:
             job_id = str(uuid.uuid4())[:8]
 
             if isinstance(agent1, str):
-                module1 = load_agent_module(agent1, f"agent1_{job_id}")
-                Agent1Class = getattr(module1, agent1_class_name)
+                Agent1Class = load_agent_module(agent1, f"agent1_{job_id}")
                 agent1 = Agent1Class()
 
             if isinstance(agent2, str):
-                module2 = load_agent_module(agent2, f"agent2_{job_id}")
-                Agent2Class = getattr(module2, agent2_class_name)
+                Agent2Class = load_agent_module(agent2, f"agent2_{job_id}")
                 agent2 = Agent2Class()
 
             # Reset environment

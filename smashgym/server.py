@@ -21,9 +21,7 @@ logger = logging.getLogger(__name__)
 
 class MatchConfig(BaseModel):
     agent1_code: str
-    agent1_class_name: str = "Agent"
     agent2_code: str | None = None
-    agent2_class_name: str = "Agent"
     stage: str = "FINAL_DESTINATION"
     num_frames: int = 3600
     stocks: int = 1
@@ -74,8 +72,6 @@ class SmashGymServer:
             return runner.run_match(
                 agent1=config.agent1_code,
                 agent2=config.agent2_code,
-                agent1_class_name=config.agent1_class_name,
-                agent2_class_name=config.agent2_class_name,
                 max_frames=config.num_frames,
             )
 

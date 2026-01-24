@@ -33,7 +33,7 @@ import random
 from smashgym.agent import MeleeAgent
 from smashgym.models import DIRECTION, Button
 
-class Agent(MeleeAgent):
+class RandomAgent(MeleeAgent):
     @property
     def character(self) -> str:
         return "FOX"
@@ -60,7 +60,7 @@ import random
 from smashgym.agent import MeleeAgent
 from smashgym.models import DIRECTION, Button
 
-class Agent(MeleeAgent):
+class AggressiveAgent(MeleeAgent):
     @property
     def character(self) -> str:
         return "FALCO"
@@ -83,9 +83,7 @@ class Agent(MeleeAgent):
 
 MATCH_CONFIG = {
     "agent1_code": RANDOM_AGENT,
-    "agent1_class_name": "Agent",
     "agent2_code": AGGRESSIVE_AGENT,
-    "agent2_class_name": "Agent",
     "stage": "FINAL_DESTINATION",
     "num_frames": 600,  # Short matches for timing test
     "stocks": 1,
