@@ -20,21 +20,21 @@ def load_agent_module(
     Dynamically load agent code as a module.
 
     Extracts code from markdown format:
-        # START-BLOCK
-        ```python
-        import ...
-        class Agent:
-            ...
-        ```
-        # END-BLOCK
+    # START-BLOCK
+    ```python
+    import ...
+    class Agent:
+        ...
+    ```
+    # END-BLOCK
     """
     import re
 
-    # Extract content between start and end tags
-    if start_tag in code and end_tag in code:
-        start_idx = code.index(start_tag) + len(start_tag)
-        end_idx = code.index(end_tag)
-        code = code[start_idx:end_idx].strip()
+    # Extract content between start and end tags (handles whitespace/indentation)
+    block_pattern = rf"^\s*{re.escape(start_tag)}\s*\n(.*?)\n\s*{re.escape(end_tag)}"
+    block_match = re.search(block_pattern, code, re.DOTALL | re.MULTILINE)
+    if block_match:
+        code = block_match.group(1).strip()
 
     # Extract code from markdown code block ```python ... ```
     match = re.search(rf"```(?:{language})?\s*\n(.*?)```", code, re.DOTALL)
