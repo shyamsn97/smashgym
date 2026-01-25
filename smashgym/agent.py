@@ -39,6 +39,10 @@ def convert_button_to_melee_button(button: Button) -> melee.Button:
 class Controller:
     def __init__(self, controller: melee.Controller):
         self.controller = controller
+        self.last_input: str | None = None  # Track last input for stats
+        self.last_attack: str | None = (
+            None  # Track last attack input (for damage attribution)
+        )
 
     def press_button(self, button: Button):
         """
@@ -61,9 +65,23 @@ class Controller:
         Returns:
             None: The button is pressed with the given direction.
         """
+        # Build input string for tracking
+        dirs = []
+        if x_direction == DIRECTION.LEFT:
+            dirs.append("LEFT")
+        elif x_direction == DIRECTION.RIGHT:
+            dirs.append("RIGHT")
+        if y_direction == DIRECTION.UP:
+            dirs.append("UP")
+        elif y_direction == DIRECTION.DOWN:
+            dirs.append("DOWN")
+        dir_str = "+".join(dirs) if dirs else "NEUTRAL"
+        self.last_input = f"{dir_str}+{button.name}"
+        self.last_attack = self.last_input  # Button press = attack
+
         x, y = convert_direction_to_x_y(x_direction, y_direction)
-        button = convert_button_to_melee_button(button)
-        self.controller.simple_press(x, y, button)
+        melee_button = convert_button_to_melee_button(button)
+        self.controller.simple_press(x, y, melee_button)
 
     def tilt_main_stick(self, x_direction: DIRECTION, y_direction: DIRECTION):
         """Tilt the main stick with a direction.
@@ -73,6 +91,18 @@ class Controller:
         Returns:
             None: The main stick is tilted with the given direction.
         """
+        # Build input string for tracking
+        dirs = []
+        if x_direction == DIRECTION.LEFT:
+            dirs.append("LEFT")
+        elif x_direction == DIRECTION.RIGHT:
+            dirs.append("RIGHT")
+        if y_direction == DIRECTION.UP:
+            dirs.append("UP")
+        elif y_direction == DIRECTION.DOWN:
+            dirs.append("DOWN")
+        self.last_input = "+".join(dirs) if dirs else "NEUTRAL"
+
         x, y = convert_direction_to_x_y(x_direction, y_direction)
         self.controller.tilt_analog(melee.Button.BUTTON_MAIN, x, y)
 
@@ -84,8 +114,25 @@ class Controller:
         Returns:
             None: The c-stick is tilted with the given direction.
         """
+        # Build input string for tracking
+        dirs = []
+        if x_direction == DIRECTION.LEFT:
+            dirs.append("LEFT")
+        elif x_direction == DIRECTION.RIGHT:
+            dirs.append("RIGHT")
+        if y_direction == DIRECTION.UP:
+            dirs.append("UP")
+        elif y_direction == DIRECTION.DOWN:
+            dirs.append("DOWN")
+        dir_str = "+".join(dirs) if dirs else "NEUTRAL"
+        self.last_input = f"C-{dir_str}"
+        self.last_attack = self.last_input  # C-stick = smash attack
+
         x, y = convert_direction_to_x_y(x_direction, y_direction)
         self.controller.tilt_analog(melee.Button.BUTTON_C_STICK, x, y)
+
+    def shield(self):
+        self.controller.press_button(Button.L)
 
     def flush(self):
         self.controller.flush()

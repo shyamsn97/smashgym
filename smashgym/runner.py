@@ -6,41 +6,36 @@ import melee
 
 from smashgym.agent import Controller, MeleeAgent
 from smashgym.dolphin import AI, Dolphin
-from smashgym.models import MatchResult, PlayerState
+from smashgym.models import ActionStat, InputStat, MatchResult, PlayerState
 
 
 def load_agent_module(
     code: str,
     module_name: str,
-    start_tag: str = "# START-BLOCK",
-    end_tag: str = "# END-BLOCK",
-    language: str = "python",
+    start_tag: str | None = None,
+    end_tag: str | None = None,
+    language: str | None = None,
 ) -> type[MeleeAgent]:
     """
     Dynamically load agent code and return the MeleeAgent subclass.
-
-    Extracts code from markdown format:
-    # START-BLOCK
-    ```python
-    import ...
-    class Agent:
-        ...
-    ```
-    # END-BLOCK
     """
     import inspect
     import re
 
     # Extract content between start and end tags (handles whitespace/indentation)
-    block_pattern = rf"^\s*{re.escape(start_tag)}\s*\n(.*?)\n\s*{re.escape(end_tag)}"
-    block_match = re.search(block_pattern, code, re.DOTALL | re.MULTILINE)
-    if block_match:
-        code = block_match.group(1).strip()
+    if start_tag is not None and end_tag is not None:
+        block_pattern = (
+            rf"^\s*{re.escape(start_tag)}\s*\n(.*?)\n\s*{re.escape(end_tag)}"
+        )
+        block_match = re.search(block_pattern, code, re.DOTALL | re.MULTILINE)
+        if block_match:
+            code = block_match.group(1).strip()
 
-    # Extract code from markdown code block ```python ... ```
-    match = re.search(rf"```(?:{language})?\s*\n(.*?)```", code, re.DOTALL)
-    if match:
-        code = match.group(1)
+    if language is not None:
+        # Extract code from markdown code block ```python ... ```
+        match = re.search(rf"```(?:{language})?\s*\n(.*?)```", code, re.DOTALL)
+        if match:
+            code = match.group(1)
 
     spec = importlib.util.spec_from_loader(module_name, loader=None)
     module = importlib.util.module_from_spec(spec)
@@ -150,25 +145,25 @@ class DolphinRunner:
         self, player1_state: PlayerState, player2_state: PlayerState
     ) -> tuple[bool, int]:
         winner = 0
-        player1_win = False
-        player2_win = False
         done = False
-        if self.starting_stocks - player1_state.stock >= self.stocks:
+        p1_lost = self.starting_stocks - player1_state.stock >= self.stocks
+        p2_lost = self.starting_stocks - player2_state.stock >= self.stocks
+
+        if p1_lost or p2_lost:
             done = True
-            player1_win = True
-            winner = 1
-        if self.starting_stocks - player2_state.stock >= self.stocks:
-            done = True
-            player2_win = True
-            winner = 2
-        if player1_win and player2_win:
-            winner = 0
+            if p1_lost and p2_lost:
+                winner = 0  # Draw
+            elif p1_lost:
+                winner = 2  # P1 lost stocks -> P2 wins
+            else:
+                winner = 1  # P2 lost stocks -> P1 wins
         return done, winner
 
     def run_match(
         self,
         agent1: Union[MeleeAgent, str],
         agent2: Optional[Union[MeleeAgent, str]] = None,
+        job_id: str | None = None,
         max_frames: Optional[int] = None,
     ) -> MatchResult:
         """
@@ -181,21 +176,65 @@ class DolphinRunner:
             max_frames: Override max frames for this match (uses instance default if None)
 
         Returns:
-            dict with keys: frames_played, winner, p1_damage_dealt, p2_damage_dealt
+            MatchResult with frames_played, winner, and PlayerStats for p1/p2
         """
+        import math
+
         # Override max_frames if provided
         if max_frames is not None:
             self.max_frames = max_frames
-        result = MatchResult(
-            frames_played=0,
-            winner=None,
-            p1_damage_dealt=0.0,
-            p2_damage_dealt=0.0,
-        )
+
+        from collections import defaultdict
+
+        # Initialize stats tracking
+        stats = {
+            1: {
+                "airborne": 0,
+                "offstage": 0,
+                "shield": 0,
+                "hitstun": 0,
+                "invuln": 0,
+                "total_dist": 0.0,
+                "total_speed": 0.0,
+                "prev_stocks": 0,
+                "kills": 0,
+                "deaths": 0,
+            },
+            2: {
+                "airborne": 0,
+                "offstage": 0,
+                "shield": 0,
+                "hitstun": 0,
+                "invuln": 0,
+                "total_dist": 0.0,
+                "total_speed": 0.0,
+                "prev_stocks": 0,
+                "kills": 0,
+                "deaths": 0,
+            },
+        }
+        prev_damage = {1: 0.0, 2: 0.0}
+        damage_dealt = {1: 0.0, 2: 0.0}
+        frames_counted = 0
+
+        # Input tracking: {input_name: {"count": N, "damage": D, "hits": H}}
+        input_stats = {
+            1: defaultdict(lambda: {"count": 0, "damage": 0.0, "hits": 0}),
+            2: defaultdict(lambda: {"count": 0, "damage": 0.0, "hits": 0}),
+        }
+
+        # Action state tracking: {action_name: {"count": N, "damage": D, "hits": H}}
+        action_stats = {
+            1: defaultdict(lambda: {"count": 0, "damage": 0.0, "hits": 0}),
+            2: defaultdict(lambda: {"count": 0, "damage": 0.0, "hits": 0}),
+        }
+
+        result = MatchResult()
 
         try:
             # Load agents from code strings if needed
-            job_id = str(uuid.uuid4())[:8]
+            if job_id is None:
+                job_id = str(uuid.uuid4())[:8]
 
             if isinstance(agent1, str):
                 Agent1Class = load_agent_module(agent1, f"agent1_{job_id}")
@@ -206,12 +245,19 @@ class DolphinRunner:
                 agent2 = Agent2Class()
 
             # Reset environment
+            char1 = agent1.character
             char2 = agent2.character if agent2 else "FOX"
-            states, controllers = self.reset(agent1.character, char2)
+            states, controllers = self.reset(char1, char2)
             controller1 = controllers[1]
             controller2 = controllers[2]
 
-            prev_damage = {1: 0.0, 2: 0.0}
+            # Store characters for result
+            result.p1.character = char1
+            result.p2.character = char2
+
+            # Track starting stocks
+            stats[1]["prev_stocks"] = states[1].stock
+            stats[2]["prev_stocks"] = states[2].stock
 
             # Run match loop
             while True:
@@ -219,15 +265,81 @@ class DolphinRunner:
                 if done or states is None:
                     break
 
-                result.frames_played += 1
+                frames_counted += 1
                 p1, p2 = states[1], states[2]
 
-                # Track damage
+                # Track attack inputs from controllers (only button presses and c-stick)
+                for pid, ctrl in [(1, controller1), (2, controller2)]:
+                    if ctrl.last_attack:
+                        input_stats[pid][ctrl.last_attack]["count"] += 1
+
+                # Track action states (what move the character is in)
+                for pid, ps in [(1, p1), (2, p2)]:
+                    action_stats[pid][ps.action.name]["count"] += 1
+
+                # Track damage dealt and attribute to attacker's input and action
                 if p2.percent > prev_damage[2]:
-                    result.p1_damage_dealt += p2.percent - prev_damage[2]
+                    dmg = p2.percent - prev_damage[2]
+                    damage_dealt[1] += dmg
+                    # Attribute damage to P1's last attack input
+                    if controller1.last_attack:
+                        input_stats[1][controller1.last_attack]["damage"] += dmg
+                        input_stats[1][controller1.last_attack]["hits"] += 1
+                    # Attribute damage to P1's current action state
+                    action_stats[1][p1.action.name]["damage"] += dmg
+                    action_stats[1][p1.action.name]["hits"] += 1
                 if p1.percent > prev_damage[1]:
-                    result.p2_damage_dealt += p1.percent - prev_damage[1]
+                    dmg = p1.percent - prev_damage[1]
+                    damage_dealt[2] += dmg
+                    # Attribute damage to P2's last attack input
+                    if controller2.last_attack:
+                        input_stats[2][controller2.last_attack]["damage"] += dmg
+                        input_stats[2][controller2.last_attack]["hits"] += 1
+                    # Attribute damage to P2's current action state
+                    action_stats[2][p2.action.name]["damage"] += dmg
+                    action_stats[2][p2.action.name]["hits"] += 1
                 prev_damage[1], prev_damage[2] = p1.percent, p2.percent
+
+                # Track deaths/kills (stock lost = death, opponent gets kill)
+                if p1.stock < stats[1]["prev_stocks"]:
+                    stats[1]["deaths"] += 1
+                    stats[2]["kills"] += 1
+                    stats[1]["prev_stocks"] = p1.stock
+                if p2.stock < stats[2]["prev_stocks"]:
+                    stats[2]["deaths"] += 1
+                    stats[1]["kills"] += 1
+                    stats[2]["prev_stocks"] = p2.stock
+
+                # Track positioning stats
+                for pid, ps in [(1, p1), (2, p2)]:
+                    if not ps.on_ground:
+                        stats[pid]["airborne"] += 1
+                    if ps.off_stage:
+                        stats[pid]["offstage"] += 1
+                    if ps.shield_strength < 60:  # Shielding (full shield = 60)
+                        stats[pid]["shield"] += 1
+                    if ps.hitstun_frames_left > 0:
+                        stats[pid]["hitstun"] += 1
+                    if ps.invulnerable:
+                        stats[pid]["invuln"] += 1
+
+                    # Speed (combine all speed components)
+                    speed = math.sqrt(
+                        ps.speed_air_x_self**2
+                        + ps.speed_y_self**2
+                        + ps.speed_ground_x_self**2
+                        + ps.speed_x_attack**2
+                        + ps.speed_y_attack**2
+                    )
+                    stats[pid]["total_speed"] += speed
+
+                # Distance between players
+                dist = math.sqrt(
+                    (p1.position[0] - p2.position[0]) ** 2
+                    + (p1.position[1] - p2.position[1]) ** 2
+                )
+                stats[1]["total_dist"] += dist
+                stats[2]["total_dist"] += dist
 
                 # Run agents
                 agent1.act(p1, p2, controller1)
@@ -237,7 +349,74 @@ class DolphinRunner:
                 if agent2 is not None:
                     controller2.flush()
 
+            # Build result
             result.winner = winner if winner else None
+            result.frames_played = frames_counted
+            result.duration_seconds = frames_counted / 60.0
+
+            # Populate player stats
+            for pid, pstats in [(1, result.p1), (2, result.p2)]:
+                ps = states[pid] if states else None
+                s = stats[pid]
+                n = max(frames_counted, 1)
+
+                pstats.damage_dealt = damage_dealt[pid]
+                pstats.damage_taken = damage_dealt[3 - pid]  # Opponent's damage dealt
+                pstats.kills = s["kills"]
+                pstats.deaths = s["deaths"]
+                # Adjust stocks to match config (game starts with 4, we use self.stocks)
+                stocks_lost = self.starting_stocks - (ps.stock if ps else 0)
+                pstats.stocks_remaining = max(0, self.stocks - stocks_lost)
+                pstats.final_percent = ps.percent if ps else 0.0
+
+                pstats.airborne_pct = 100 * s["airborne"] / n
+                pstats.offstage_pct = 100 * s["offstage"] / n
+                pstats.shield_pct = 100 * s["shield"] / n
+                pstats.hitstun_pct = 100 * s["hitstun"] / n
+                pstats.invulnerable_pct = 100 * s["invuln"] / n
+
+                pstats.avg_distance_to_opponent = s["total_dist"] / n
+                pstats.avg_speed = s["total_speed"] / n
+
+                # Build top damaging inputs (only inputs that dealt damage, sorted by damage)
+                damaging_inputs = [
+                    (name, data)
+                    for name, data in input_stats[pid].items()
+                    if data["hits"] > 0
+                ]
+                sorted_inputs = sorted(
+                    damaging_inputs, key=lambda x: x[1]["damage"], reverse=True
+                )[:5]
+                pstats.top_inputs = [
+                    InputStat(
+                        input=input_name,
+                        count=data["count"],
+                        pct=100 * data["count"] / n,
+                        damage=data["damage"],
+                        hits=data["hits"],
+                    )
+                    for input_name, data in sorted_inputs
+                ]
+
+                # Build top damaging actions (only actions that dealt damage, sorted by damage)
+                damaging_actions = [
+                    (name, data)
+                    for name, data in action_stats[pid].items()
+                    if data["hits"] > 0
+                ]
+                sorted_actions = sorted(
+                    damaging_actions, key=lambda x: x[1]["damage"], reverse=True
+                )[:5]
+                pstats.top_actions = [
+                    ActionStat(
+                        action=action_name,
+                        count=data["count"],
+                        pct=100 * data["count"] / n,
+                        damage=data["damage"],
+                        hits=data["hits"],
+                    )
+                    for action_name, data in sorted_actions
+                ]
 
         finally:
             # Clean up Dolphin process

@@ -57,6 +57,9 @@ volume = modal.Volume.from_name("smashgym-data", create_if_missing=True)
 
 
 @app.function(image=image, volumes={"/data": volume}, cpu=32, memory=8192, timeout=3600)
+@modal.concurrent(  # how many requests can one replica handle? tune carefully!
+    max_inputs=128
+)
 @modal.asgi_app()
 def server():
     """FastAPI server for running Melee matches."""

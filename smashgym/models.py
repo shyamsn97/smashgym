@@ -155,10 +155,116 @@ class PlayerState(BaseModel):
         )
 
 
+class InputStat(BaseModel):
+    """Stats for a controller input (stick + button)."""
+
+    input: str  # e.g. "RIGHT+A", "UP+B", "C-DOWN", "LEFT"
+    count: int = 0  # times used
+    pct: float = 0.0  # % of total frames
+    damage: float = 0.0  # damage dealt from this input
+    hits: int = 0  # times this input dealt damage
+
+    def __str__(self) -> str:
+        dmg_str = f", {self.damage:.1f}dmg/{self.hits}hits" if self.hits > 0 else ""
+        return f"{self.input}: {self.pct:.1f}% ({self.count}){dmg_str}"
+
+
+class ActionStat(BaseModel):
+    """Stats for a game action state (what move the character is doing)."""
+
+    action: str  # e.g. "NAIR", "FSMASH", "DASH_ATTACK"
+    count: int = 0  # frames in this action
+    pct: float = 0.0  # % of total frames
+    damage: float = 0.0  # damage dealt while in this action
+    hits: int = 0  # times damage was dealt in this action
+
+    def __str__(self) -> str:
+        dmg_str = f", {self.damage:.1f}dmg/{self.hits}hits" if self.hits > 0 else ""
+        return f"{self.action}: {self.pct:.1f}% ({self.count}){dmg_str}"
+
+
+class PlayerStats(BaseModel):
+    """Detailed stats for a player in a match."""
+
+    # Character
+    character: str = ""
+
+    # Combat
+    damage_dealt: float = 0.0
+    damage_taken: float = 0.0
+    kills: int = 0
+    deaths: int = 0
+    stocks_remaining: int = 0
+    final_percent: float = 0.0
+
+    # Positioning (percentages of total frames)
+    airborne_pct: float = 0.0  # % of time in air
+    offstage_pct: float = 0.0  # % of time off stage
+    shield_pct: float = 0.0  # % of time shielding
+
+    # State (percentages)
+    hitstun_pct: float = 0.0  # % of time in hitstun (getting comboed)
+    invulnerable_pct: float = 0.0  # % of time invulnerable
+
+    # Averages
+    avg_distance_to_opponent: float = 0.0
+    avg_speed: float = 0.0
+
+    # Top damaging inputs (sorted by damage dealt)
+    top_inputs: list[InputStat] = Field(default_factory=list)
+
+    # Top action states (sorted by damage dealt)
+    top_actions: list[ActionStat] = Field(default_factory=list)
+
+    def __str__(self) -> str:
+        lines = [
+            f"  Combat: {self.damage_dealt:.1f} dealt, {self.damage_taken:.1f} taken, {self.kills}K/{self.deaths}D",
+            f"  Stocks: {self.stocks_remaining} @ {self.final_percent:.1f}%",
+            f"  Position: {self.airborne_pct:.1f}% air, {self.offstage_pct:.1f}% offstage, {self.shield_pct:.1f}% shield",
+            f"  State: {self.hitstun_pct:.1f}% hitstun, {self.invulnerable_pct:.1f}% invuln",
+            f"  Movement: {self.avg_speed:.1f} avg speed, {self.avg_distance_to_opponent:.1f} avg dist",
+        ]
+        if self.top_inputs:
+            lines.append("  Top Inputs:")
+            for inp in self.top_inputs:
+                lines.append(f"    - {inp}")
+        if self.top_actions:
+            lines.append("  Top Actions:")
+            for act in self.top_actions:
+                lines.append(f"    - {act}")
+        return "\n".join(lines)
+
+
 class MatchResult(BaseModel):
-    frames_played: int
-    winner: int | None
-    p1_damage_dealt: float
-    p2_damage_dealt: float
+    """Summary of a completed match."""
+
+    # Core
+    winner: int | None = None
+    frames_played: int = 0
+    duration_seconds: float = 0.0
+
+    # Player stats
+    p1: PlayerStats = Field(default_factory=PlayerStats)
+    p2: PlayerStats = Field(default_factory=PlayerStats)
+
+    # Error
     error: str | None = None
     traceback: str | None = None
+
+    def __str__(self) -> str:
+        winner_str = f"P{self.winner}" if self.winner else "Draw"
+        p1_char = f" ({self.p1.character})" if self.p1.character else ""
+        p2_char = f" ({self.p2.character})" if self.p2.character else ""
+        lines = [
+            "=== Match Result ===",
+            f"Winner: {winner_str} | {self.frames_played} frames ({self.duration_seconds:.1f}s)",
+            "",
+            f"Player 1{p1_char}:",
+            str(self.p1),
+            "",
+            f"Player 2{p2_char}:",
+            str(self.p2),
+        ]
+        if self.error:
+            lines.append(f"\nError: {self.error}")
+        return "\n".join(lines)
