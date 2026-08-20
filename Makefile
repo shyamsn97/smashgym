@@ -1,6 +1,10 @@
-.PHONY: clean clean-build clean-pyc clean-test coverage dist docs help install lint lint/flake8
-	{%- if cookiecutter.use_black == 'y' %} lint/black{% endif %}
+.PHONY: help rollout videos pull deploy bench test lint install clean clean-build clean-pyc clean-test
 .DEFAULT_GOAL := help
+
+N ?= 8
+STEPS ?= 900
+OUT ?= episodes
+MODAL ?= .venv/bin/modal
 
 define BROWSER_PYSCRIPT
 import os, webbrowser, sys
@@ -24,6 +28,23 @@ export PRINT_HELP_PYSCRIPT
 
 BROWSER := python -c "$$BROWSER_PYSCRIPT"
 
+help:
+	@python -c "$$PRINT_HELP_PYSCRIPT" < $(MAKEFILE_LIST)
+
+rollout: ## run N gym episodes on Modal and pull events (make rollout N=1)
+	$(MODAL) run scripts/deploy_modal.py::main --n $(N) --steps $(STEPS) --save --out $(OUT)
+
+videos: ## full rollout + event stream + mp4s (slow; make videos N=1)
+	$(MODAL) run scripts/deploy_modal.py::main --n $(N) --steps $(STEPS) --video --out $(OUT)
+
+pull: ## download existing episode folders from the volume
+	$(MODAL) volume get smashgym-data matches $(OUT)
+
+deploy: ## deploy the OpenEnv HTTP/WS server
+	$(MODAL) deploy scripts/deploy_modal.py
+
+bench: ## time a SmashEnv reset vs step on Modal
+	$(MODAL) run scripts/deploy_modal.py::bench
 
 clean: clean-build clean-pyc clean-test ## remove all build, test, coverage and Python artifacts
 

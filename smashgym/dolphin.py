@@ -186,6 +186,11 @@ class Dolphin:
         self._autostart = True
         self._connect_code = connect_code
 
+        # Track which ports are CPU
+        self._cpu_ports = [
+            port for port, player in players.items() if isinstance(player, CPU)
+        ]
+
         for port, player in players.items():
             skip_controller = False
 
@@ -201,6 +206,7 @@ class Dolphin:
             controller = melee.Controller(console, port, player.controller_type())
             self.controllers[port] = controller
 
+            # Add both CPU and AI to menuing controllers
             if isinstance(player, (CPU, AI)):
                 self._menuing_controllers.append((controller, player))
 

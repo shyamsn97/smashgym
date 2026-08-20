@@ -1,8 +1,64 @@
+import json
+import math
 from enum import Enum
+from typing import Literal
 
-import melee
-from melee.enums import Action
 from pydantic import BaseModel, Field
+
+try:
+    from pydantic import field_validator
+except ImportError:
+    from pydantic import validator
+
+    def field_validator(*fields, mode="after", **kwargs):
+        """Pydantic 2 spelling with a Pydantic 1 fallback."""
+        return validator(
+            *fields,
+            pre=mode == "before",
+            allow_reuse=True,
+            **kwargs,
+        )
+
+try:
+    from openenv.core.env_server.types import (
+        Action as OpenEnvAction,
+        Observation as OpenEnvObservation,
+        State as OpenEnvState,
+    )
+except ImportError:
+    # Results and timeout helpers remain usable in lightweight installations.
+    OpenEnvAction = OpenEnvObservation = OpenEnvState = BaseModel
+
+try:
+    import melee
+    from melee.enums import Action
+
+    HAS_MELEE = True
+except ImportError:
+    # Only PlayerState needs libmelee, and libmelee needs a Dolphin build. Results,
+    # events and stats do not, so degrade instead of failing the import: that is
+    # what lets the client run on a machine that will never run a match.
+    melee = None
+    Action = int
+    HAS_MELEE = False
+
+
+def dump_json(model: BaseModel, indent: int | None = 2) -> str:
+    """Serialize a model, working on either pydantic version.
+
+    Deployment images do not all carry the same pydantic major, and the two spell
+    this differently.
+    """
+    if hasattr(model, "model_dump_json"):
+        return model.model_dump_json(indent=indent)
+    return model.json(indent=indent)
+
+
+def dump_obj(model: BaseModel) -> dict:
+    """Model as JSON-safe primitives, on either pydantic version."""
+    if hasattr(model, "model_dump"):
+        return model.model_dump(mode="json")
+    return json.loads(model.json())
 
 
 class Button(Enum):
@@ -33,9 +89,28 @@ class FACE_DIRECTION(Enum):
 
 
 def action_docstring():
+    if not HAS_MELEE:
+        return "Possible actions: (unavailable, libmelee is not installed)"
     return "Possible actions:\n" + ",".join(
         [f"{action.name}: {action.value}" for action in Action]
     )
+
+
+def _finite(value):
+    """Zero out a non-finite number, leaving everything else alone.
+
+    Deliberately duck-typed rather than an isinstance check against float:
+    libmelee reads the collision box straight out of emulator memory and hands
+    back numpy scalars, which are not float instances and so slipped past the
+    obvious version of this.
+    """
+    if value is None or isinstance(value, (bool, int, str, Enum)):
+        return value
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+    return number if math.isfinite(number) else 0.0
 
 
 class PlayerState(BaseModel):
@@ -100,6 +175,21 @@ class PlayerState(BaseModel):
         description="Bottom edge of the Environmental collision box. (x, y) offset from player's center.",
     )
 
+    @field_validator("*", mode="before")
+    @classmethod
+    def _zero_non_finite(cls, value):
+        """Replace NaN and infinity with zero.
+
+        Melee has not populated every struct on every frame — the collision box
+        is read back as uninitialised memory during the countdown — and what
+        arrives is NaN. Pydantic accepts that as a float but writes it to JSON as
+        null, which then fails to parse back, and a NaN reaching a policy poisons
+        every weight it touches. Cheaper to stop it here than anywhere later.
+        """
+        if isinstance(value, (tuple, list)):
+            return tuple(_finite(v) for v in value)
+        return _finite(value)
+
     @classmethod
     def docstring(cls):
         string = "PlayerState is a Pydantic model:\n"
@@ -107,7 +197,7 @@ class PlayerState(BaseModel):
             string += f"{field_name} ({field_info.annotation.__name__}): {field_info.description}\n"
         return string
 
-    def from_gamestate(gamestate: melee.GameState, player_id: int):
+    def from_gamestate(gamestate: "melee.GameState", player_id: int):
         return PlayerState(
             position=(
                 gamestate.players[player_id].position.x,
@@ -183,11 +273,120 @@ class ActionStat(BaseModel):
         return f"{self.action}: {self.pct:.1f}% ({self.count}){dmg_str}"
 
 
+class EventType(str, Enum):
+    """Types of match events."""
+
+    DAMAGE = "damage"  # Player dealt damage
+    KILL = "kill"  # Player took a stock
+    DEATH = "death"  # Player lost a stock
+    SELF_DESTRUCT = "self_destruct"  # Player SD'd (died without being hit)
+    COMBO_START = "combo_start"  # Started a combo
+    COMBO_END = "combo_end"  # Combo ended
+    EDGEGUARD = "edgeguard"  # Hit opponent offstage
+
+
+class MatchEvent(BaseModel):
+    """A timestamped event during a match."""
+
+    frame: int  # Frame number when event occurred
+    type: EventType  # Type of event
+    player: int  # Player who caused/experienced the event (1 or 2)
+    player_name: str = ""  # Name of the player (agent class name or character)
+    target: int | None = None  # Target player (for damage/kill events)
+    target_name: str = ""  # Name of the target player
+    damage: float | None = None  # Damage dealt (for damage events)
+    total_damage: float | None = None  # Target's percent after damage
+    action: str | None = None  # Action state that caused it
+    input: str | None = None  # Controller input that caused it
+    position: tuple[float, float] | None = None  # Position where it happened
+    target_position: tuple[float, float] | None = None  # Target's position
+    combo_count: int | None = None  # For combo events
+    combo_damage: float | None = None  # Total combo damage (for combo_end)
+
+    def _pname(self) -> str:
+        """Get display name for player."""
+        return self.player_name or f"Player {self.player}"
+
+    def _tname(self) -> str:
+        """Get display name for target."""
+        return self.target_name or f"Player {self.target}"
+
+    def __str__(self) -> str:
+        time_str = f"Timestep {self.frame}"
+        time_sec = f"({self.frame / 60:.2f}s)"
+        pname = self._pname()
+        tname = self._tname()
+
+        if self.type == EventType.DAMAGE:
+            pos_str = ""
+            if self.target_position:
+                pos_str = f" (x: {self.target_position[0]:.1f}, y: {self.target_position[1]:.1f})"
+            action_str = f" with {self.action}" if self.action else ""
+            input_str = f" [{self.input}]" if self.input else ""
+            return (
+                f"{time_str} {time_sec}: {pname} damaged {tname}{pos_str}"
+                f"{action_str}{input_str} for {self.damage:.1f}%"
+                f" (now at {self.total_damage:.1f}%)"
+            )
+
+        elif self.type == EventType.KILL:
+            action_str = f" with {self.action}" if self.action else ""
+            # target_position is where the victim died
+            pos_str = ""
+            if self.target_position:
+                pos_str = f" (x: {self.target_position[0]:.1f}, y: {self.target_position[1]:.1f})"
+            return f"{time_str} {time_sec}: {pname}{pos_str} KO'd {tname}{action_str}!"
+
+        elif self.type == EventType.DEATH:
+            # DEATH is now mostly internal - KILL event shows the full info
+            pos_str = ""
+            if self.position:
+                pos_str = f" (x: {self.position[0]:.1f}, y: {self.position[1]:.1f})"
+            return f"{time_str} {time_sec}: {pname}{pos_str} lost a stock"
+
+        elif self.type == EventType.SELF_DESTRUCT:
+            pos_str = ""
+            if self.position:
+                pos_str = f" (x: {self.position[0]:.1f}, y: {self.position[1]:.1f})"
+            return f"{time_str} {time_sec}: {pname}{pos_str} SELF-DESTRUCTED!"
+
+        elif self.type == EventType.COMBO_START:
+            tpos_str = ""
+            if self.target_position:
+                tpos_str = f" (x: {self.target_position[0]:.1f}, y: {self.target_position[1]:.1f})"
+            return (
+                f"{time_str} {time_sec}: {pname} started a combo on {tname}{tpos_str}"
+            )
+
+        elif self.type == EventType.COMBO_END:
+            tpos_str = ""
+            if self.target_position:
+                tpos_str = f" (x: {self.target_position[0]:.1f}, y: {self.target_position[1]:.1f})"
+            return (
+                f"{time_str} {time_sec}: {pname} combo on {tname}{tpos_str} ended - "
+                f"{self.combo_count} hits for {self.combo_damage:.1f}% total damage"
+            )
+
+        elif self.type == EventType.EDGEGUARD:
+            pos_str = ""
+            if self.target_position:
+                pos_str = f" (x: {self.target_position[0]:.1f}, y: {self.target_position[1]:.1f})"
+            action_str = f" with {self.action}" if self.action else ""
+            return (
+                f"{time_str} {time_sec}: {pname} edgeguard on {tname}{pos_str}"
+                f"{action_str} for {self.damage:.1f}%"
+                f" (now at {self.total_damage:.1f}%)"
+            )
+
+        return f"{time_str} {time_sec}: {self.type.value} by {pname}"
+
+
 class PlayerStats(BaseModel):
     """Detailed stats for a player in a match."""
 
-    # Character
-    character: str = ""
+    # Identity
+    name: str = ""  # Agent class name (e.g., "RandomAgent", "CPU")
+    character: str = ""  # Character used (e.g., "FOX", "MARTH")
 
     # Combat
     damage_dealt: float = 0.0
@@ -210,6 +409,11 @@ class PlayerStats(BaseModel):
     avg_distance_to_opponent: float = 0.0
     avg_speed: float = 0.0
 
+    # Frames where act() exceeded the per-frame budget
+    slow_frames: int = 0
+    slow_frame_pct: float = 0.0
+    act_errors: int = 0
+
     # Top damaging inputs (sorted by damage dealt)
     top_inputs: list[InputStat] = Field(default_factory=list)
 
@@ -224,6 +428,11 @@ class PlayerStats(BaseModel):
             f"  State: {self.hitstun_pct:.1f}% hitstun, {self.invulnerable_pct:.1f}% invuln",
             f"  Movement: {self.avg_speed:.1f} avg speed, {self.avg_distance_to_opponent:.1f} avg dist",
         ]
+        if self.slow_frames or self.act_errors:
+            lines.append(
+                f"  Budget: {self.slow_frames} slow frames ({self.slow_frame_pct:.1f}%), "
+                f"{self.act_errors} act errors"
+            )
         if self.top_inputs:
             lines.append("  Top Inputs:")
             for inp in self.top_inputs:
@@ -239,6 +448,8 @@ class MatchResult(BaseModel):
     """Summary of a completed match."""
 
     # Core
+    job_id: str | None = None
+    """Server-side match id. Needed to fetch this match's saved artifacts."""
     winner: int | None = None
     frames_played: int = 0
     duration_seconds: float = 0.0
@@ -247,24 +458,125 @@ class MatchResult(BaseModel):
     p1: PlayerStats = Field(default_factory=PlayerStats)
     p2: PlayerStats = Field(default_factory=PlayerStats)
 
+    # Match events timeline
+    events: list[MatchEvent] = Field(default_factory=list)
+
+    # Replay
+    replay_path: str | None = None
+    """Where the .slp landed on the server."""
+    saved: bool = False
+    """True when this match's files were collected under its job id, and so can be
+    fetched from the server by job id alone. Set by running with save=True."""
+
     # Error
     error: str | None = None
     traceback: str | None = None
 
     def __str__(self) -> str:
-        winner_str = f"P{self.winner}" if self.winner else "Draw"
+        p1_name = self.p1.name or "Player 1"
+        p2_name = self.p2.name or "Player 2"
+        winner_str = (
+            p1_name if self.winner == 1 else (p2_name if self.winner == 2 else "Draw")
+        )
         p1_char = f" ({self.p1.character})" if self.p1.character else ""
         p2_char = f" ({self.p2.character})" if self.p2.character else ""
         lines = [
             "=== Match Result ===",
             f"Winner: {winner_str} | {self.frames_played} frames ({self.duration_seconds:.1f}s)",
             "",
-            f"Player 1{p1_char}:",
+            f"{p1_name}{p1_char}:",
             str(self.p1),
             "",
-            f"Player 2{p2_char}:",
+            f"{p2_name}{p2_char}:",
             str(self.p2),
         ]
+
+        # Add key events summary (kills, self-destructs, combos)
+        if self.events:
+            key_events = [
+                e
+                for e in self.events
+                if e.type
+                in (
+                    EventType.KILL,
+                    EventType.SELF_DESTRUCT,
+                    EventType.COMBO_END,
+                )
+            ]
+            if key_events:
+                lines.append("")
+                lines.append("=== Key Events ===")
+                for event in key_events:
+                    lines.append(str(event))
+
+        if self.replay_path:
+            lines.append(f"\nReplay: {self.replay_path}")
         if self.error:
             lines.append(f"\nError: {self.error}")
+        if self.traceback:
+            lines.append(f"\nTraceback:\n{self.traceback}")
         return "\n".join(lines)
+
+    def events_str(
+        self, max_events: int | None = None, event_types: list[EventType] | None = None
+    ) -> str:
+        """Get a string representation of match events.
+
+        Args:
+            max_events: Maximum number of events to show (None = all)
+            event_types: Filter to specific event types (None = all)
+        """
+        filtered = self.events
+        if event_types:
+            filtered = [e for e in filtered if e.type in event_types]
+
+        if max_events:
+            filtered = filtered[:max_events]
+
+        if not filtered:
+            return "No events recorded"
+
+        lines = [f"=== Match Events ({len(filtered)} of {len(self.events)}) ==="]
+        for event in filtered:
+            lines.append(str(event))
+        return "\n".join(lines)
+
+
+# OpenEnv wire models live here with the rest of SmashGym's data models.
+ButtonName = Literal["A", "B", "X", "Y", "Z", "L", "R"]
+MAX_HOLD_FRAMES = 60
+
+
+class MeleeAction(OpenEnvAction):
+    """One controller input held for one or more game frames."""
+
+    main_x: float = Field(0.5, ge=0.0, le=1.0)
+    main_y: float = Field(0.5, ge=0.0, le=1.0)
+    c_x: float = Field(0.5, ge=0.0, le=1.0)
+    c_y: float = Field(0.5, ge=0.0, le=1.0)
+    buttons: list[ButtonName] = Field(default_factory=list)
+    shoulder: float = Field(0.0, ge=0.0, le=1.0)
+    hold_frames: int = Field(1, ge=1, le=MAX_HOLD_FRAMES)
+
+
+class MeleeObservation(OpenEnvObservation):
+    """Observation returned after an action is held."""
+
+    frame: int = 0
+    me: PlayerState | None = None
+    opponent: PlayerState | None = None
+    winner: int | None = None
+
+
+class MeleeState(OpenEnvState):
+    """Episode-level state outside the observation stream."""
+
+    job_id: str | None = None
+    frames: int = 0
+    character: str = ""
+    opponent: str = ""
+    opponent_character: str = ""
+    stage: str = ""
+    done: bool = False
+    winner: int | None = None
+    total_reward: float = 0.0

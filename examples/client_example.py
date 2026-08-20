@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""
-Example client for the SmashGym Agent Server.
+"""Whole-match REST client (optional).
 
-Usage:
+The main interface is OpenEnv: see `examples/openenv_episode.py` and
+`examples/rollout.py`. This script submits agent source to `/match`.
+
     modal deploy scripts/deploy_modal.py
     python examples/client_example.py
-
-    # Or locally:
-    uvicorn smashgym.server:app --reload
     python examples/client_example.py --local
 """
 
@@ -15,7 +13,7 @@ import asyncio
 import sys
 import time
 
-import httpx
+from smashgym.client import SmashGymClient, MatchConfig
 
 SERVER_URL = "https://jesterlabs--smashgym-server.modal.run"
 
@@ -26,6 +24,7 @@ from smashgym.agent import MeleeAgent
 from smashgym.models import DIRECTION, Button
 
 class RandomAgent(MeleeAgent):
+
     @property
     def character(self) -> str:
         return "FOX"
@@ -49,6 +48,7 @@ from smashgym.agent import MeleeAgent
 from smashgym.models import DIRECTION, Button
 
 class AggressiveAgent(MeleeAgent):
+
     @property
     def character(self) -> str:
         return "FALCO"
@@ -67,161 +67,135 @@ class AggressiveAgent(MeleeAgent):
             controller.tilt_main_stick(x_dir, DIRECTION.NEUTRAL)
 '''
 
-MATCH_CONFIG = {
-    "agent1_code": RANDOM_AGENT,
-    "agent2_code": AGGRESSIVE_AGENT,
-    "stage": "FINAL_DESTINATION",
-    "num_frames": 600,
-    "stocks": 1,
-    "headless": True,
-    "enable_ffw": True,
-}
+
+async def run_single_match(client: SmashGymClient) -> None:
+    """Run a single match between two agents."""
+    print("\n" + "=" * 50)
+    print("Running single match: RandomAgent vs AggressiveAgent")
+    print("=" * 50)
+
+    t0 = time.perf_counter()
+    result = await client.run_match(
+        agent1_code=RANDOM_AGENT,
+        agent2_code=AGGRESSIVE_AGENT,
+        num_frames=1800,
+        stocks=4,
+    )
+    elapsed = time.perf_counter() - t0
+
+    print(f"\nCompleted in {elapsed:.2f}s")
+    print(result)
 
 
-async def submit_all(client: httpx.AsyncClient, configs: list[dict]) -> list[str]:
-    """Submit all, return future_ids immediately."""
-    async def submit_one(config: dict) -> str:
-        resp = await client.post("/submit", json=config)
-        return resp.json()["future_id"]
+async def run_batch_matches(client: SmashGymClient, n: int = 16) -> None:
+    """Run multiple matches concurrently."""
+    print("\n" + "=" * 50)
+    print(f"Running {n} matches concurrently")
+    print("=" * 50)
 
-    tasks = [submit_one(c) for c in configs]
-    return await asyncio.gather(*tasks)
+    configs = [
+        MatchConfig(
+            agent1_code=RANDOM_AGENT,
+            agent2_code=AGGRESSIVE_AGENT,
+            num_frames=1800,
+            stocks=4,
+            save_replay=True,
+            replay_dir="/data/replays/test/",
+        )
+        for _ in range(n)
+    ]
 
+    def on_progress(done: int, total: int):
+        print(f"  {done}/{total} complete...", end="\r")
 
-async def get_results(
-    client: httpx.AsyncClient,
-    future_ids: list[str],
-    poll_interval: float = 0.5,
-) -> list[dict]:
-    """Poll all futures until complete."""
-    results = {}
-    pending = set(future_ids)
+    t0 = time.perf_counter()
+    results = await client.run_batch(configs, on_progress=on_progress)
+    elapsed = time.perf_counter() - t0
 
-    while pending:
-        tasks = {fid: client.get(f"/result/{fid}") for fid in pending}
-        responses = await asyncio.gather(*tasks.values())
+    print(f"  {len(results)}/{n} complete" + " " * 20)
+    print(f"\nAll {n} matches completed in {elapsed:.2f}s ({elapsed/n:.2f}s avg)")
 
-        for fid, resp in zip(tasks.keys(), responses):
-            if resp.status_code != 200:
-                print(f"\n  Error for {fid}: {resp.status_code} {resp.text}")
-                results[fid] = {"status": "failed", "result": None}
-                pending.discard(fid)
-                continue
-            future = resp.json()
-            if future.get("status") in ("completed", "failed"):
-                results[fid] = future
-                pending.discard(fid)
+    # Show results summary
+    wins = {1: 0, 2: 0, None: 0}
+    for r in results:
+        wins[r.winner] += 1
 
-        if pending:
-            print(f"  {len(results)}/{len(future_ids)} complete, {len(pending)} pending...", end="\r")
-            await asyncio.sleep(poll_interval)
+    print(f"\nResults: P1 wins: {wins[1]}, P2 wins: {wins[2]}, Draws: {wins[None]}")
 
-    print(f"  {len(results)}/{len(future_ids)} complete" + " " * 20)
-    return [results[fid] for fid in future_ids]
-
-
-async def run_batch(url: str, n: int = 128) -> list[dict]:
-    """Submit n futures, then poll for all results."""
-    configs = [MATCH_CONFIG for _ in range(n)]
-
-    async with httpx.AsyncClient(base_url=url, timeout=300.0) as client:
-        # Phase 1: Submit all
-        print(f"\nSubmitting {n} futures...")
-        t0 = time.perf_counter()
-        future_ids = await submit_all(client, configs)
-        submit_time = time.perf_counter() - t0
-        print(f"  Submitted {n} in {submit_time:.2f}s ({n/submit_time:.0f}/sec)")
-
-        # Phase 2: Get results
-        print(f"\nGetting results...")
-        t0 = time.perf_counter()
-        results = await get_results(client, future_ids)
-        poll_time = time.perf_counter() - t0
-        print(f"  All results in {poll_time:.2f}s")
-    
-    # Summary
-    completed = sum(1 for r in results if r["status"] == "completed")
-    failed = sum(1 for r in results if r["status"] == "failed")
-    print(f"\nResults: {completed} completed, {failed} failed")
-    
-    return results
+    # Show first result as example
+    if results:
+        print("\nExample result (Match 1):")
+        print(results[0])
 
 
-def format_result(data: dict) -> str:
-    """Format a match result dict using MatchResult's __str__."""
-    from smashgym.models import MatchResult
+async def run_vs_cpu_matches(client: SmashGymClient, n: int = 4) -> None:
+    """Run matches against Level 9 CPU."""
+    print("\n" + "=" * 50)
+    print(f"Running {n} matches vs Level 9 CPU")
+    print("=" * 50)
 
-    result = MatchResult(**data)
-    return str(result)
+    configs = [
+        MatchConfig(
+            agent1_code=RANDOM_AGENT,
+            agent2_code=None,  # CPU opponent
+            num_frames=1800,
+            stocks=1,
+            save_replay=True,
+            replay_dir="/data/replays/cpu-test/",
+        )
+        for _ in range(n)
+    ]
 
+    def on_progress(done: int, total: int):
+        print(f"  {done}/{total} complete...", end="\r")
 
-async def run_sync(url: str, n: int = 16) -> float:
-    """Run n matches sequentially (sync), return total time."""
-    print(f"\n{'='*50}")
-    print(f"SYNC: Running {n} matches sequentially")
-    print('='*50)
+    t0 = time.perf_counter()
+    results = await client.run_batch(configs, on_progress=on_progress)
+    elapsed = time.perf_counter() - t0
 
-    start = time.perf_counter()
-    async with httpx.AsyncClient(base_url=url, timeout=300.0) as client:
-        for i in range(n):
-            t0 = time.perf_counter()
-            resp = await client.post("/match", json=MATCH_CONFIG)
-            result = resp.json()
-            elapsed = time.perf_counter() - t0
-            print(f"\nMatch {i+1} ({elapsed:.2f}s):")
-            print(format_result(result))
+    print(f"  {len(results)}/{n} complete" + " " * 20)
+    print(f"\nAll {n} CPU matches completed in {elapsed:.2f}s")
 
-    total = time.perf_counter() - start
-    print(f"\nSync total: {total:.2f}s ({total/n:.2f}s avg)")
-    return total
+    # Show results
+    agent_wins = sum(1 for r in results if r.winner == 1)
+    cpu_wins = sum(1 for r in results if r.winner == 2)
+    draws = sum(1 for r in results if r.winner is None)
 
+    print(f"\nResults: Agent wins: {agent_wins}, CPU wins: {cpu_wins}, Draws: {draws}")
 
-async def run_async(url: str, n: int = 16) -> float:
-    """Run n matches concurrently (async), return total time."""
-    print(f"\n{'='*50}")
-    print(f"ASYNC: Running {n} matches concurrently")
-    print('='*50)
-
-    start = time.perf_counter()
-    results = await run_batch(url, n)
-    total = time.perf_counter() - start
-
-    for i, r in enumerate(results):
-        if r.get("result"):
-            print(f"\nMatch {i+1}:")
-            print(format_result(r["result"]))
-
-    print(f"\nAsync total: {total:.2f}s")
-    return total
+    # Show first result
+    if results:
+        print("\nExample result (Match 1):")
+        print(results[0])
 
 
 async def main():
     url = "http://localhost:8000" if "--local" in sys.argv else SERVER_URL
     n = int(sys.argv[2]) if len(sys.argv) > 2 else 16
 
+    client = SmashGymClient(url)
+
     # Health check
     print(f"Connecting to {url}...")
-    async with httpx.AsyncClient(base_url=url, timeout=10.0) as client:
-        try:
-            health = (await client.get("/health")).json()
-            print(f"Server healthy: {health}")
-        except httpx.ConnectError:
-            print(f"ERROR: Cannot connect to {url}")
-            return
+    try:
+        health = await client.health()
+        print(f"Server healthy: {health}")
+    except Exception as e:
+        print(f"ERROR: Cannot connect to {url}: {e}")
+        return
 
-    # Run sync
-    sync_time = await run_sync(url, n)
+    # Run single match
+    # await run_single_match(client)
 
-    # Run async
-    async_time = await run_async(url, n)
+    # Run batch matches
+    await run_batch_matches(client, n)
 
-    # Compare
-    print(f"\n{'='*50}")
-    print("COMPARISON")
-    print('='*50)
-    print(f"  Sync:  {sync_time:.2f}s")
-    print(f"  Async: {async_time:.2f}s")
-    print(f"  Speedup: {sync_time/async_time:.1f}x faster with async")
+    # Run vs CPU (uncomment to enable)
+    # await run_vs_cpu_matches(client, n=4)
+
+    print("\n" + "=" * 50)
+    print("DONE")
+    print("=" * 50)
 
 
 if __name__ == "__main__":

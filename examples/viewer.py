@@ -27,7 +27,7 @@ def main():
     args = sys.argv[1:]
 
     if not args:
-        slp_path = "/Users/shyam/Downloads/Game_20260123T071102.slp"
+        slp_path = "/Users/shyam/Downloads/Game_20260130T025817.slp"
     else:
         slp_path = args[0]
 
