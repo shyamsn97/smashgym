@@ -9,11 +9,11 @@ replay and events under the job id instead of discarding them.
 import argparse
 from pathlib import Path
 
-from smashgym.client import MatchConfig, SmashGymClient
+from smashgym.env.client import MatchConfig, SmashGymClient
 
 AGENT = '''
-from smashgym.agent import MeleeAgent
-from smashgym.models import DIRECTION, Button
+from smashgym.env.agent import MeleeAgent
+from smashgym.env.models import DIRECTION, Button
 
 
 class Aggressive(MeleeAgent):

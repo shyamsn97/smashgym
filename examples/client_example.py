@@ -13,15 +13,15 @@ import asyncio
 import sys
 import time
 
-from smashgym.client import SmashGymClient, MatchConfig
+from smashgym.env.client import SmashGymClient, MatchConfig
 
 SERVER_URL = "https://jesterlabs--smashgym-server.modal.run"
 
 
 RANDOM_AGENT = '''
 import random
-from smashgym.agent import MeleeAgent
-from smashgym.models import DIRECTION, Button
+from smashgym.env.agent import MeleeAgent
+from smashgym.env.models import DIRECTION, Button
 
 class RandomAgent(MeleeAgent):
 
@@ -44,8 +44,8 @@ class RandomAgent(MeleeAgent):
 
 AGGRESSIVE_AGENT = '''
 import random
-from smashgym.agent import MeleeAgent
-from smashgym.models import DIRECTION, Button
+from smashgym.env.agent import MeleeAgent
+from smashgym.env.models import DIRECTION, Button
 
 class AggressiveAgent(MeleeAgent):
 

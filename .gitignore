@@ -58,4 +58,6 @@ docs/*/research/*
 .DS_Store
 videos/
 episodes/
+archives/
+runs/
 docs/research/*

@@ -4,10 +4,10 @@ import time
 
 import pytest
 
-from smashgym.engine import MatchTimeout, Watchdog
+from smashgym.env.engine import MatchTimeout, Watchdog
 
 INFINITE = """
-from smashgym.agent import MeleeAgent
+from smashgym.env.agent import MeleeAgent
 
 
 class Hang(MeleeAgent):
@@ -21,7 +21,7 @@ class Hang(MeleeAgent):
 """
 
 BROKEN = """
-from smashgym.agent import MeleeAgent
+from smashgym.env.agent import MeleeAgent
 
 
 class Broken(MeleeAgent):
@@ -34,8 +34,8 @@ class Broken(MeleeAgent):
 """
 
 FINE = """
-from smashgym.agent import MeleeAgent
-from smashgym.models import DIRECTION, Button
+from smashgym.env.agent import MeleeAgent
+from smashgym.env.models import DIRECTION, Button
 
 
 class Fine(MeleeAgent):
@@ -71,7 +71,7 @@ def test_watchdog_disarms_cleanly():
 
 def _validate():
     pytest.importorskip("melee", reason="libmelee not installed in this environment")
-    from smashgym.agent import validate_agent
+    from smashgym.env.agent import validate_agent
 
     return validate_agent
 
@@ -94,7 +94,7 @@ def test_validate_catches_agents_that_never_act():
 
 def test_load_agent_module_still_works():
     pytest.importorskip("melee", reason="libmelee not installed in this environment")
-    from smashgym.agent import load_agent_module
+    from smashgym.env.agent import load_agent_module
 
     cls = load_agent_module(FINE, "fine_test")
     assert cls().character == "FOX"

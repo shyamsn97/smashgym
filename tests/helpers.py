@@ -2,7 +2,7 @@
 
 import melee
 
-from smashgym.models import FACE_DIRECTION, PlayerState
+from smashgym.env.models import FACE_DIRECTION, PlayerState
 
 
 def make_state(percent=0.0, stock=4, hitstun=0, x=0.0, y=0.0, **over) -> PlayerState:

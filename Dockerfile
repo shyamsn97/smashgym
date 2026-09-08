@@ -50,4 +50,4 @@ COPY smashgym ./smashgym
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 & exec python3.11 -m uvicorn smashgym.api:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 & exec python3.11 -m uvicorn smashgym.env.api:app --host 0.0.0.0 --port 8000"]

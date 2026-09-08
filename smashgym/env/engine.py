@@ -12,8 +12,8 @@ from typing import Any, Optional, Union
 try:
     import melee
 
-    from smashgym.agent import Controller, MeleeAgent, load_agent_module
-    from smashgym.dolphin import AI, CPU, Dolphin
+    from smashgym.env.agent import Controller, MeleeAgent, load_agent_module
+    from smashgym.env.dolphin import AI, CPU, Dolphin
 except ImportError:
     # Tracking and watchdogs remain testable in client-only installations.
     melee = None
@@ -22,7 +22,7 @@ except ImportError:
 
     def load_agent_module(*args, **kwargs):
         raise RuntimeError("running matches requires the smashgym[server] extra")
-from smashgym.models import (
+from smashgym.env.models import (
     ActionStat,
     EventType,
     InputStat,
@@ -504,15 +504,22 @@ class DolphinRunner:
         return getattr(self, "_frames_played", 0)
 
     def reset(
-        self, character1: str, character2: str, cpu_opponent: bool = False
+        self,
+        character1: str,
+        character2: str,
+        cpu_opponent: bool = False,
+        cpu_p1: bool = False,
+        cpu_p2: bool = False,
     ) -> tuple[dict[int, PlayerState], dict[int, Controller]]:
         self._frames_played = 0
         self.starting_stocks = 0
         char1 = getattr(melee.Character, character1.upper())
         char2 = getattr(melee.Character, character2.upper())
+        if cpu_opponent:
+            cpu_p2 = True
         players = {
-            1: AI(char1),
-            2: CPU(char2, level=self.cpu_level) if cpu_opponent else AI(char2),
+            1: CPU(char1, level=self.cpu_level) if cpu_p1 else AI(char1),
+            2: CPU(char2, level=self.cpu_level) if cpu_p2 else AI(char2),
         }
         self.console = Dolphin(
             path=self.dolphin_path,
@@ -532,8 +539,10 @@ class DolphinRunner:
             player: PlayerState.from_gamestate(gamestate, player) for player in PLAYERS
         }
         self.starting_stocks = states[1].stock
-        controllers = {1: Controller(self.console.controllers[1])}
-        if not cpu_opponent:
+        controllers = {}
+        if not cpu_p1:
+            controllers[1] = Controller(self.console.controllers[1])
+        if not cpu_p2:
             controllers[2] = Controller(self.console.controllers[2])
         return states, controllers
 
@@ -626,15 +635,23 @@ class Episode:
         character2: str,
         names: dict[int, str],
         cpu_opponent: bool = False,
+        cpu_p1: bool = False,
+        cpu_p2: bool = False,
     ) -> dict[int, PlayerState]:
+        if cpu_opponent:
+            cpu_p2 = True
         states, self.controllers = self.runner.reset(
-            character1, character2, cpu_opponent=cpu_opponent
+            character1,
+            character2,
+            cpu_opponent=cpu_opponent,
+            cpu_p1=cpu_p1,
+            cpu_p2=cpu_p2,
         )
         self.names = names
+        level = f" [CPU Lvl {self.runner.cpu_level}]"
         self.characters = {
-            1: character1,
-            2: character2
-            + (f" [CPU Lvl {self.runner.cpu_level}]" if cpu_opponent else ""),
+            1: character1 + (level if cpu_p1 else ""),
+            2: character2 + (level if cpu_p2 else ""),
         }
         self.tracker = MatchTracker(
             names, self.runner.starting_stocks, self.runner.stocks
@@ -698,7 +715,7 @@ def _enforce_frame_budget(
 
 def play_match(
     runner: DolphinRunner,
-    agent1: Union[MeleeAgent, str],
+    agent1: Optional[Union[MeleeAgent, str]] = None,
     agent2: Optional[Union[MeleeAgent, str]] = None,
     job_id: str | None = None,
     max_frames: Optional[int] = None,
@@ -717,17 +734,19 @@ def play_match(
             agent1 = load_agent_module(agent1, f"agent1_{job_id}")()
         if isinstance(agent2, str):
             agent2 = load_agent_module(agent2, f"agent2_{job_id}")()
-        cpu_opponent = agent2 is None
+        cpu_p1 = agent1 is None
+        cpu_p2 = agent2 is None
         names = {
-            1: type(agent1).__name__,
-            2: "CPU" if cpu_opponent else type(agent2).__name__,
+            1: "CPU" if cpu_p1 else type(agent1).__name__,
+            2: "CPU" if cpu_p2 else type(agent2).__name__,
         }
         try:
             episode.start(
-                agent1.character,
-                agent2.character if agent2 else "FOX",
+                agent1.character if agent1 else "FOX",
+                agent2.character if agent2 else "FALCO",
                 names,
-                cpu_opponent=cpu_opponent,
+                cpu_p1=cpu_p1,
+                cpu_p2=cpu_p2,
             )
         except Exception as error:
             return MatchResult(

@@ -1,134 +1,26 @@
-"""SmashGym as a Gymnasium environment.
-
-The match loop lives here. OpenEnv is a thin wrapper on top so the same env can
-be served over a WebSocket; training code should talk to `SmashEnv` directly.
-
-One episode is one match, with the policy on player one. There is no second
-agent in the gym API, so the opponent lives inside the environment — the same
-pattern chess and OpenSpiel use.
-"""
+"""SmashEnv: Melee as a Gymnasium environment."""
 
 import os
 import random
 import uuid
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable
 
 import gymnasium as gym
 import melee
 import numpy as np
 from gymnasium import spaces
-from openenv.core.env_server.interfaces import Environment
 
-from smashgym.agent import MeleeAgent, load_agent_module
-from smashgym.engine import DolphinRunner, Episode, Frame, FrameDelta, OTHER
-from smashgym.models import (
-    MAX_HOLD_FRAMES,
-    MatchResult,
-    MeleeAction,
-    MeleeObservation,
-    MeleeState,
+from smashgym.env.engine import DolphinRunner, Episode, Frame, FrameDelta, OTHER
+from smashgym.env.opponent import Opponent
+from smashgym.env.reward import (
+    BUTTONS,
+    POLICY,
+    WIN_REWARD,
+    coerce_action,
+    shaped_reward,
 )
-
-POLICY = 1
-"""The policy always plays player one. Player two is the environment's opponent."""
-
-WIN_REWARD = 1.0
-DAMAGE_SCALE = 100.0
-BUTTONS = ("A", "B", "X", "Y", "Z", "L", "R")
-
-
-def shaped_reward(delta: FrameDelta, player: int = POLICY) -> float:
-    """Percent traded, plus a full point per stock.
-
-    Scaled so a stock is worth a point and chip damage is worth hundredths, which
-    keeps the dense term from drowning out the thing that actually wins matches.
-    """
-    return (
-        (delta.dealt(player) - delta.taken(player)) / DAMAGE_SCALE
-        + delta.stocks_lost[OTHER[player]]
-        - delta.stocks_lost[player]
-    )
-
-
-def config_from_env() -> dict:
-    """Environment settings for a container, from SMASHGYM_* variables."""
-    return {
-        "character": os.getenv("SMASHGYM_CHARACTER", "FOX"),
-        "opponent": os.getenv("SMASHGYM_OPPONENT", "cpu9"),
-        "opponent_character": os.getenv("SMASHGYM_OPPONENT_CHARACTER", "FOX"),
-        "stage": os.getenv("SMASHGYM_STAGE", "FINAL_DESTINATION"),
-        "stocks": int(os.getenv("SMASHGYM_STOCKS", "4")),
-        "max_frames": int(os.getenv("SMASHGYM_MAX_FRAMES", "3600")),
-        "save": os.getenv("SMASHGYM_SAVE", "").lower() in ("1", "true", "yes"),
-    }
-
-
-def coerce_action(action: MeleeAction | dict[str, Any]) -> MeleeAction:
-    """Accept a `MeleeAction` or a gym `action_space` sample."""
-    if isinstance(action, MeleeAction):
-        return action
-    data = dict(action)
-    buttons = data.get("buttons", [])
-    if hasattr(buttons, "tolist"):
-        buttons = buttons.tolist()
-    if buttons and all(isinstance(button, (int, float, bool, np.integer, np.floating)) for button in buttons):
-        data["buttons"] = [
-            BUTTONS[index] for index, on in enumerate(buttons) if on
-        ]
-    if "hold_frames" in data:
-        data["hold_frames"] = int(data["hold_frames"])
-    for key in ("main_x", "main_y", "c_x", "c_y", "shoulder"):
-        if key in data:
-            data[key] = float(data[key])
-    return MeleeAction(**data)
-
-
-class IdleAgent(MeleeAgent):
-    """A stationary target, for smoke tests and for reading rewards by hand."""
-
-    def __init__(self, character: str = "FOX"):
-        self._character = character
-
-    @property
-    def character(self) -> str:
-        return self._character
-
-    def act(self, player_state, opponent_state, controller) -> None:
-        pass
-
-
-@dataclass
-class Opponent:
-    """Who player two is."""
-
-    agent: Optional[MeleeAgent]
-    cpu: bool
-    level: int
-    character: str
-
-    @classmethod
-    def parse(cls, spec: str, character: str = "FOX") -> "Opponent":
-        """Build an opponent from its spec string.
-
-        `cpu1`..`cpu9` is the in-game CPU, `idle` stands still, and
-        `agent:<python source>` runs a hand-written bot inside the episode loop.
-        """
-        if spec.startswith("agent:"):
-            source = spec[len("agent:"):]
-            agent = load_agent_module(source, f"opponent_{uuid.uuid4().hex[:8]}")()
-            return cls(agent, False, 0, agent.character)
-        if spec == "idle":
-            return cls(IdleAgent(character), False, 0, character)
-        if spec.startswith("cpu"):
-            level = int(spec[3:] or 9)
-            if not 1 <= level <= 9:
-                raise ValueError(f"cpu level must be 1-9, got {level}")
-            return cls(None, True, level, character)
-        raise ValueError(
-            f"unknown opponent {spec!r}; expected cpu<1-9>, idle, or agent:<code>"
-        )
+from smashgym.env.models import MAX_HOLD_FRAMES, MatchResult, MeleeState
 
 
 def _player_space() -> spaces.Dict:
@@ -230,8 +122,6 @@ class SmashEnv(gym.Env):
         super().reset(seed=seed)
         self.close()
 
-        # Agent code and the idle opponent both use `random`, so seeding here is
-        # what makes a (seed, opponent) pair reproducible.
         if seed is not None:
             random.seed(seed)
 
@@ -323,12 +213,7 @@ class SmashEnv(gym.Env):
         )
 
     def close(self) -> None:
-        """Stop the emulator, keeping whatever the episode managed to produce.
-
-        A rollout normally ends because the caller ran out of step budget rather
-        than because a stock ran out, and those episodes are worth saving too —
-        without this the directory held a replay and nothing to read it against.
-        """
+        """Stop the emulator, keeping whatever the episode managed to produce."""
         if self._episode is None:
             return
         try:
@@ -340,16 +225,9 @@ class SmashEnv(gym.Env):
             self._episode = None
 
     def result(self) -> MatchResult | None:
-        """The finished match's full stats and events, once the episode is over."""
         return self._result
 
     def _drive_opponent(self) -> None:
-        """Let player two choose an input for the frame about to be played.
-
-        The in-game CPU needs nothing from us; a scripted bot gets the same
-        interface it would in a normal match, and a throw costs it the frame
-        rather than the episode.
-        """
         agent = self._opponent.agent
         states = self._episode.states
         controller = self._episode.controllers.get(OTHER[POLICY])
@@ -369,18 +247,12 @@ class SmashEnv(gym.Env):
         return 0.0
 
     def _finish(self) -> None:
-        """Shut the emulator down and collect the episode's files if asked.
-
-        The replay is only flushed to disk when Dolphin exits, so it cannot be
-        located until after close(). The emulator is stopped first either way:
-        a failure to tally up the stats must not leave one running.
-        """
         try:
             self._result = self._episode.result()
         finally:
             self._episode.close()
         if self._directory is not None:
-            from smashgym.api import find_replay, write_artifacts
+            from smashgym.env.artifacts import find_replay, write_artifacts
 
             self._result.replay_path = find_replay(self._directory)
             write_artifacts(self._directory, self._result)
@@ -392,7 +264,6 @@ class SmashEnv(gym.Env):
     def _observe(
         self, frame: Frame, reward: float, delta: FrameDelta | None = None
     ) -> tuple[dict, dict]:
-        """Package a frame as a gym observation and info dict."""
         states = frame.states or {}
         delta = delta if delta is not None else FrameDelta()
         info = {
@@ -417,99 +288,3 @@ class SmashEnv(gym.Env):
             "winner": frame.winner if frame.done else None,
         }
         return obs, info
-
-
-class MeleeEnvironment(Environment):
-    """OpenEnv adapter around `SmashEnv`.
-
-    `step()` returns one observation with `done`/`reward` on it, because that is
-    what the wire speaks. Training code should use `SmashEnv` instead.
-    """
-
-    SUPPORTS_CONCURRENT_SESSIONS = True
-    REQUIRES_SINGLE_THREAD_EXECUTOR = True
-    """Dolphin is a subprocess with a socket behind it; keep one thread on it."""
-
-    def __init__(
-        self,
-        character: str = "FOX",
-        opponent: str = "cpu9",
-        opponent_character: str = "FOX",
-        stage: str = "FINAL_DESTINATION",
-        stocks: int | None = 4,
-        max_frames: int = 3600,
-        save: bool = False,
-        artifact_root: Path | None = None,
-        reward_fn: Callable[[FrameDelta, int], float] = shaped_reward,
-        dolphin_path: str | None = None,
-        iso_path: str | None = None,
-        emulation_speed: float = 1.0,
-        enable_ffw: bool = True,
-        **kwargs,
-    ):
-        super().__init__(**kwargs)
-        self.env = SmashEnv(
-            character=character,
-            opponent=opponent,
-            opponent_character=opponent_character,
-            stage=stage,
-            stocks=stocks,
-            max_frames=max_frames,
-            save=save,
-            artifact_root=artifact_root,
-            reward_fn=reward_fn,
-            dolphin_path=dolphin_path,
-            iso_path=iso_path,
-            emulation_speed=emulation_speed,
-            enable_ffw=enable_ffw,
-        )
-
-    def reset(
-        self,
-        seed: Optional[int] = None,
-        episode_id: Optional[str] = None,
-        **kwargs,
-    ) -> MeleeObservation:
-        options = dict(kwargs)
-        if episode_id is not None:
-            options["episode_id"] = episode_id
-        obs, info = self.env.reset(seed=seed, options=options or None)
-        return self._to_observation(obs, 0.0, False, False, info)
-
-    def step(
-        self, action: MeleeAction, timeout_s: Optional[float] = None, **kwargs
-    ) -> MeleeObservation:
-        obs, reward, terminated, truncated, info = self.env.step(action)
-        return self._to_observation(obs, reward, terminated, truncated, info)
-
-    @property
-    def state(self) -> MeleeState:
-        return self.env.state
-
-    def close(self) -> None:
-        self.env.close()
-
-    def result(self) -> MatchResult | None:
-        return self.env.result()
-
-    def _to_observation(
-        self,
-        obs: dict,
-        reward: float,
-        terminated: bool,
-        truncated: bool,
-        info: dict,
-    ) -> MeleeObservation:
-        metadata = dict(info)
-        done = terminated or truncated
-        if done:
-            metadata.setdefault("reason", "frame_limit" if truncated else "match_end")
-        return MeleeObservation(
-            done=done,
-            reward=reward,
-            metadata=metadata,
-            frame=obs["frame"],
-            me=obs["me"],
-            opponent=obs["opponent"],
-            winner=obs["winner"],
-        )

@@ -32,16 +32,20 @@ server = [
     "numpy",
 ]
 render = ["py-slippi"]
+evolve = ["openai"]
+lab = ["mcp>=1.0"]
 dev = ["pytest", "pytest-asyncio", "black", "isort", "flake8"]
 
 [project.scripts]
 # `server` is the name OpenEnv's tooling looks for; both commands use the one
 # canonical app inside the smashgym package.
-server = "smashgym.api:main"
-smashgym-server = "smashgym.api:main"
+server = "smashgym.env.api:main"
+smashgym-server = "smashgym.env.api:main"
+smashlab = "smashgym.lab.cli:main"
+smashlab-mcp = "smashgym.lab.mcp:main"
 
-[tool.setuptools]
-packages = ["smashgym"]
+[tool.setuptools.packages.find]
+include = ["smashgym*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

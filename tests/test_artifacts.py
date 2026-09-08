@@ -5,20 +5,20 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("melee", reason="smashgym.models needs libmelee")
+pytest.importorskip("melee", reason="smashgym.env.models needs libmelee")
 
 from fastapi import HTTPException  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
-from smashgym.api import (  # noqa: E402
-    EVENTS_NAME,
+from smashgym.env.artifacts import EVENTS_NAME, RESULT_NAME  # noqa: E402
+from smashgym.env.api import (  # noqa: E402
     REPLAY_NAME,
-    RESULT_NAME,
     SmashGymServer,
     artifact_dir,
     artifact_path,
     write_artifacts,
 )
-from smashgym.models import EventType, MatchEvent, MatchResult  # noqa: E402
+from smashgym.env.models import EventType, MatchEvent, MatchResult  # noqa: E402
 
 
 def make_result(job_id="abc123") -> MatchResult:
@@ -147,3 +147,18 @@ async def test_render_needs_a_saved_replay(tmp_path):
     with pytest.raises(HTTPException) as caught:
         await server.render("job1")
     assert caught.value.status_code == 404
+
+
+def test_match_artifacts_support_optional_bearer_auth(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMASHGYM_MATCH_TOKEN", "secret")
+    server = SmashGymServer(max_workers=1, artifact_root=tmp_path)
+    directory = tmp_path / "job1"
+    directory.mkdir()
+    (directory / EVENTS_NAME).write_text("[]")
+
+    with TestClient(server.app) as client:
+        assert client.get("/artifacts/job1").status_code == 401
+        response = client.get(
+            "/artifacts/job1", headers={"Authorization": "Bearer secret"}
+        )
+        assert response.status_code == 200

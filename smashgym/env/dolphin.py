@@ -102,6 +102,10 @@ class Dolphin:
         self._players = players
         self.stage = stage
         self.min_slp_version = min_slp_version
+        self._cpu_ports = [
+            port for port, player in players.items() if isinstance(player, CPU)
+        ]
+        self._cpu_released = False
 
         platform = None
 
@@ -185,11 +189,6 @@ class Dolphin:
         self._menuing_controllers: list[tuple[melee.Controller, CPU | AI]] = []
         self._autostart = True
         self._connect_code = connect_code
-
-        # Track which ports are CPU
-        self._cpu_ports = [
-            port for port, player in players.items() if isinstance(player, CPU)
-        ]
 
         for port, player in players.items():
             skip_controller = False
@@ -305,32 +304,89 @@ class Dolphin:
 
         return gamestate
 
-    def step(self) -> melee.GameState:
-        gamestate = self.next_gamestate()
+    def _cpu_ready(self, gamestate: melee.GameState) -> bool:
+        """True once every CPU port is actually a CPU at the requested level."""
+        for port in self._cpu_ports:
+            player = self._players[port]
+            state = gamestate.players.get(port)
+            if state is None:
+                return False
+            if getattr(state, "cpu_level", 0) != player.level:
+                return False
+        return True
 
-        # The console object keeps track of how long your bot is taking to process frames
-        #   And can warn you if it's taking too long
-        # if self.console.processingtime * 1000 > 12:
-        #     print("WARNING: Last frame took " + str(self.console.processingtime*1000) + "ms to process.")
+    def _should_autostart(
+        self, gamestate: melee.GameState, index: int, menu_frames: int
+    ) -> bool:
+        """Don't press start until CPU slots are set. 30 frames is too early."""
+        if not (self._autostart and index == 0):
+            return False
+        if self._cpu_ports:
+            # Give the slider time, then start even if CSS telemetry is incomplete.
+            return menu_frames > 240
+        return menu_frames > 30
 
+    def _release_cpu_controllers(self) -> None:
+        """Stop writing pads on CPU ports so Melee's CPU AI can actually play.
+
+        Do not close the pipe: the EXI-AI build stops emitting frames if a
+        connected port disappears mid-match.
+        """
+        if self._cpu_released or not self._cpu_ports:
+            return
+        for port in list(self._cpu_ports):
+            controller = self.controllers.get(port)
+            if controller is None:
+                continue
+            try:
+                controller.release_all()
+                controller.flush()
+            except Exception:
+                pass
+            if controller in self.console.controllers:
+                self.console.controllers.remove(controller)
+        self._cpu_released = True
+
+    def _navigate_menus(self, gamestate: melee.GameState) -> melee.GameState:
         menu_frames = 0
         while is_menu_state(gamestate):
+            if menu_frames > 1800:
+                details = []
+                for port in (1, 2):
+                    state = gamestate.players.get(port)
+                    if state is None:
+                        details.append(f"p{port}=missing")
+                        continue
+                    details.append(
+                        f"p{port} char={getattr(state.character, 'name', state.character)}"
+                        f" cpu={getattr(state, 'cpu_level', None)}"
+                        f" status={getattr(state.controller_status, 'name', state.controller_status)}"
+                        f" coin={getattr(state, 'coin_down', None)}"
+                        f" cursor={getattr(getattr(state, 'cursor', None), 'x', None)}"
+                    )
+                raise TimeoutError(
+                    f"stuck in menus for {menu_frames} frames; "
+                    + ", ".join(details)
+                )
             for i, (controller, player) in enumerate(self._menuing_controllers):
-
                 self.menu_helper.menu_helper_simple(
                     gamestate,
                     controller,
                     stage_selected=self.stage,
                     connect_code=self._connect_code,
-                    autostart=self._autostart and i == 0 and menu_frames > 30,
+                    autostart=self._should_autostart(gamestate, i, menu_frames),
                     swag=False,
                     costume=i,
                     **player.menuing_kwargs(),
                 )
-
             gamestate = self.next_gamestate()
             menu_frames += 1
+        return gamestate
 
+    def step(self) -> melee.GameState:
+        gamestate = self.next_gamestate()
+        if is_menu_state(gamestate):
+            gamestate = self._navigate_menus(gamestate)
         return gamestate
 
     def iter_gamestates(
@@ -338,28 +394,10 @@ class Dolphin:
     ) -> Iterator[melee.GameState]:
         while True:
             gamestate = self.next_gamestate()
-
-            menu_frames = 0
-            while is_menu_state(gamestate):
+            if is_menu_state(gamestate):
                 if not skip_menu_frames:
                     yield gamestate
-
-                for i, (controller, player) in enumerate(self._menuing_controllers):
-
-                    self.menu_helper.menu_helper_simple(
-                        gamestate,
-                        controller,
-                        stage_selected=self.stage,
-                        connect_code=self._connect_code,
-                        autostart=self._autostart and i == 0 and menu_frames > 180,
-                        swag=False,
-                        costume=i,
-                        **player.menuing_kwargs(),
-                    )
-
-                gamestate = self.next_gamestate()
-                menu_frames += 1
-
+                gamestate = self._navigate_menus(gamestate)
             yield gamestate
 
     def stop(self):

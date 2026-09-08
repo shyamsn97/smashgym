@@ -36,7 +36,7 @@ def main():
     else:
         output_path = Path(slp_path).with_suffix(".mp4")
 
-    from smashgym.viewer import SlpToMp4
+    from smashgym.env.viewer import SlpToMp4
 
     converter = SlpToMp4(
         dolphin_dir=DOLPHIN_DIR,

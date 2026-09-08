@@ -15,10 +15,11 @@ pytest.importorskip("openenv", reason="the OpenEnv wrapper subclasses openenv")
 
 from helpers import make_state  # noqa: E402
 
-import smashgym.env as env_module  # noqa: E402
+import smashgym.env.gym as env_module  # noqa: E402
 from smashgym.env import MeleeEnvironment, Opponent, coerce_action, shaped_reward  # noqa: E402
-from smashgym.engine import FrameDelta  # noqa: E402
-from smashgym.models import MeleeAction, MeleeObservation  # noqa: E402
+from smashgym.env.engine import FrameDelta  # noqa: E402
+from smashgym.env.opponent import IdleAgent  # noqa: E402
+from smashgym.env.models import MeleeAction, MeleeObservation  # noqa: E402
 
 
 class FakeController:
@@ -47,11 +48,15 @@ class FakeRunner:
         self.closed = 0
         self.controllers = {}
 
-    def reset(self, character1, character2, cpu_opponent=False):
+    def reset(self, character1, character2, cpu_opponent=False, cpu_p1=False, cpu_p2=False):
         self.characters = (character1, character2)
-        self.cpu_opponent = cpu_opponent
-        self.controllers = {1: FakeController()}
-        if not cpu_opponent:
+        if cpu_opponent:
+            cpu_p2 = True
+        self.cpu_opponent = cpu_p2
+        self.controllers = {}
+        if not cpu_p1:
+            self.controllers[1] = FakeController()
+        if not cpu_p2:
             self.controllers[2] = FakeController()
         return {1: make_state(), 2: make_state()}, self.controllers
 
@@ -279,7 +284,7 @@ def test_a_scripted_opponent_acts_on_every_held_frame(monkeypatch):
 
 
 def test_an_opponent_that_throws_does_not_end_the_episode(monkeypatch):
-    class Angry(env_module.IdleAgent):
+    class Angry(IdleAgent):
         def act(self, *args):
             raise ValueError("boom")
 
@@ -308,7 +313,7 @@ def test_bad_opponent_specs_are_rejected(spec):
 
 def test_an_agent_opponent_brings_its_own_character():
     code = """
-from smashgym.agent import MeleeAgent
+from smashgym.env.agent import MeleeAgent
 
 class Camper(MeleeAgent):
     @property
@@ -346,7 +351,7 @@ def test_state_survives_a_round_trip(monkeypatch):
     env.reset(episode_id="wire")
     env.step(act())
 
-    from smashgym.models import MeleeState
+    from smashgym.env.models import MeleeState
 
     state = env.state
     back = MeleeState(**json.loads(state.model_dump_json()))

@@ -18,8 +18,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from smashgym.client import MeleeEnv
-from smashgym.models import MeleeAction
+from smashgym.env.client import MeleeEnv
+from smashgym.env.models import MeleeAction
 
 MODAL_URL = "https://jesterlabs--smashgym-server.modal.run"
 HOLD_FRAMES = 4

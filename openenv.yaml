@@ -2,5 +2,5 @@ spec_version: 1
 name: smashgym
 type: space
 runtime: fastapi
-app: smashgym.api:app
+app: smashgym.env.api:app
 port: 8000

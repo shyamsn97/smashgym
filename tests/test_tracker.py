@@ -11,8 +11,8 @@ pytest.importorskip("melee", reason="PlayerState needs libmelee")
 
 from helpers import make_state as state  # noqa: E402
 
-from smashgym.models import EventType, MatchResult  # noqa: E402
-from smashgym.engine import SD_THRESHOLD_FRAMES, MatchTracker  # noqa: E402
+from smashgym.env.models import EventType, MatchResult  # noqa: E402
+from smashgym.env.engine import SD_THRESHOLD_FRAMES, MatchTracker  # noqa: E402
 
 NAMES = {1: "Alice", 2: "Bob"}
 
@@ -32,7 +32,7 @@ def test_non_finite_readings_are_zeroed():
     import json
     import math
 
-    from smashgym.models import PlayerState
+    from smashgym.env.models import PlayerState
 
     reading = state(
         ecb_top=(float("nan"), 1.0),

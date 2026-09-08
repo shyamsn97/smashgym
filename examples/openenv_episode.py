@@ -12,8 +12,8 @@ import random
 import time
 from pathlib import Path
 
-from smashgym.client import MeleeEnv
-from smashgym.models import MeleeAction
+from smashgym.env.client import MeleeEnv
+from smashgym.env.models import MeleeAction
 
 HOLD_FRAMES = 4
 """Frames per decision. Melee runs at 60 Hz, so 4 is 15 decisions a second, and

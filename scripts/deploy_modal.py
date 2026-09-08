@@ -19,7 +19,10 @@ Videos (saves .slp, renders on Modal, downloads mp4s):
     modal run scripts/deploy_modal.py::main --n 2 --steps 100 --video --out videos
     make videos N=2 STEPS=100
 
-Render existing volume replays: python scripts/render_replays.py --get
+MAP-Elites (LLM rewrites MeleeAgents, evaluated vs CPU):
+
+    modal run scripts/deploy_modal.py::mapelites --gens 8
+    make mapelites GENS=8
 """
 
 import os
@@ -128,9 +131,25 @@ render_image = (
 
 app = modal.App("smashgym")
 volume = modal.Volume.from_name("smashgym-data", create_if_missing=True)
+server_secrets = (
+    [
+        modal.Secret.from_dict(
+            {"SMASHGYM_MATCH_TOKEN": os.environ["SMASHGYM_MATCH_TOKEN"]}
+        )
+    ]
+    if os.getenv("SMASHGYM_MATCH_TOKEN")
+    else []
+)
 
 
-@app.function(image=image, volumes={"/data": volume}, cpu=32, memory=8192, timeout=3600)
+@app.function(
+    image=image,
+    volumes={"/data": volume},
+    secrets=server_secrets,
+    cpu=32,
+    memory=8192,
+    timeout=3600,
+)
 @modal.concurrent(  # how many requests can one replica handle? tune carefully!
     max_inputs=128
 )
@@ -155,7 +174,7 @@ def server():
         "SMASHGYM_MAX_SESSIONS": os.environ.get("SMASHGYM_MAX_SESSIONS", "8"),
     })
 
-    from smashgym.api import app, matches
+    from smashgym.env.api import app, matches
 
     async def _sync_artifacts():
         """Push our writes and pull everyone else's."""
@@ -229,7 +248,7 @@ def render(
         out = Path(out_path if out_path.startswith("/data") else f"/data/{out_path}")
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    from smashgym.viewer import SlpToMp4
+    from smashgym.env.viewer import SlpToMp4
 
     started = time.time()
     try:
@@ -327,7 +346,7 @@ def _rush(observation, hold_frames: int = 4):
     """Run at the opponent and mash. Enough to drive a rollout."""
     import random
 
-    from smashgym.models import MeleeAction
+    from smashgym.env.models import MeleeAction
 
     me = observation["me"] if isinstance(observation, dict) else observation.me
     opponent = (
@@ -432,7 +451,7 @@ def _pull_episode(job_id: str, dest: pathlib.Path) -> list[pathlib.Path]:
 
 
 def _print_events(events: list) -> None:
-    from smashgym.models import MatchEvent
+    from smashgym.env.models import MatchEvent
 
     print(f"  {len(events)} events")
     for raw in events:
@@ -524,7 +543,7 @@ def bench(steps: int = 60, hold_frames: int = 4, opponent: str = "cpu9") -> dict
     _boot_runtime()
 
     from smashgym.env import SmashEnv
-    from smashgym.models import MeleeAction
+    from smashgym.env.models import MeleeAction
 
     env = SmashEnv(opponent=opponent, max_frames=steps * hold_frames + 120)
     timings, done_at, frames = [], None, 0
@@ -561,3 +580,183 @@ def bench(steps: int = 60, hold_frames: int = 4, opponent: str = "cpu9") -> dict
     for key, value in report.items():
         print(f"  {key}: {value}")
     return report
+
+
+@app.function(image=image, volumes={"/data": volume}, cpu=8, memory=8192, timeout=1800)
+def evaluate_agent(
+    code: str = "",
+    seed: int = 0,
+    frames: int = 1800,
+    stocks: int = 4,
+    save: bool = False,
+    opponent_code: str | None = None,
+    cpu_vs_cpu: bool = False,
+) -> dict:
+    """Play agent source vs CPU 9, vs `opponent_code`, or CPU vs CPU."""
+    import melee
+
+    from smashgym.env.artifacts import find_replay, write_artifacts
+    from smashgym.env.engine import DolphinRunner, play_match
+    from smashgym.map_elites.evaluate import evaluation_from_result
+
+    _boot_runtime()
+    job_id = f"{'cpucpu' if cpu_vs_cpu else 'cpu' if opponent_code is None else 'vs'}-{seed}"
+    replay_dir = f"/data/matches/{job_id}" if save else None
+    if save:
+        pathlib.Path(replay_dir).mkdir(parents=True, exist_ok=True)
+    runner = DolphinRunner(
+        dolphin_path="/opt/slippi/netplay",
+        iso_path="/data/melee.iso",
+        stage=melee.Stage.FINAL_DESTINATION,
+        use_headless=True,
+        stocks=stocks,
+        max_frames=frames,
+        enable_ffw=True,
+        cpu_level=9,
+        save_replay=save,
+        replay_dir=replay_dir,
+        max_match_seconds=600.0,
+    )
+    if cpu_vs_cpu:
+        result = play_match(runner, None, None, job_id=job_id, max_frames=frames)
+    else:
+        result = play_match(
+            runner, code, opponent_code, job_id=job_id, max_frames=frames
+        )
+    if save:
+        result.replay_path = find_replay(replay_dir)
+        write_artifacts(pathlib.Path(replay_dir), result)
+        volume.commit()
+    evaluation = evaluation_from_result(result)
+    return {
+        "job_id": job_id if save else None,
+        "replay": result.replay_path,
+        "fitness": evaluation.fitness,
+        "cell": evaluation.cell,
+        "stats": evaluation.stats,
+        "events": evaluation.events,
+        "error": evaluation.error,
+        "frames": evaluation.frames,
+        "winner": evaluation.winner,
+        "p1_damage_dealt": result.p1.damage_dealt,
+        "p1_damage_taken": result.p1.damage_taken,
+        "p2_damage_dealt": result.p2.damage_dealt,
+        "p2_damage_taken": result.p2.damage_taken,
+        "p2_name": result.p2.name,
+        "p2_character": result.p2.character,
+    }
+
+
+@app.local_entrypoint()
+def cpu_match(
+    code: str = "episodes/cpu-test/gpt5_bot_runnable.py",
+    frames: int = 720,
+    stocks: int = 1,
+    seed: int = 0,
+    video: bool = True,
+    vs_cpu: bool = True,
+    cpu_vs_cpu: bool = False,
+    out: str = "episodes/cpu-test",
+):
+    """Play one agent file vs CPU 9, vs the seed, or CPU vs CPU."""
+    from pathlib import Path
+
+    from smashgym.env.models import MatchEvent
+    from smashgym.lab.workspace import seed_source
+
+    if cpu_vs_cpu:
+        source = ""
+        opponent = None
+        label = "CPU 9 vs CPU 9"
+        print(f"playing {label} ({frames} frames, {stocks} stock)")
+        result = evaluate_agent.remote(
+            source,
+            seed=seed,
+            frames=frames,
+            stocks=stocks,
+            save=True,
+            cpu_vs_cpu=True,
+        )
+    else:
+        source = Path(code).read_text()
+        opponent = None if vs_cpu else seed_source()
+        label = "CPU 9" if vs_cpu else "seed bot"
+        print(f"playing {code} vs {label} ({frames} frames, {stocks} stock)")
+        result = evaluate_agent.remote(
+            source,
+            seed=seed,
+            frames=frames,
+            stocks=stocks,
+            save=True,
+            opponent_code=opponent,
+        )
+    print(f"  error={result.get('error')}")
+    print(f"  winner={result.get('winner')} frames={result.get('frames')}")
+    print(
+        f"  p1 dealt {result.get('p1_damage_dealt')} taken {result.get('p1_damage_taken')}"
+    )
+    print(
+        f"  p2 ({result.get('p2_name')} {result.get('p2_character')}) "
+        f"dealt {result.get('p2_damage_dealt')} taken {result.get('p2_damage_taken')}"
+    )
+    events = result.get("events") or []
+    print(f"  {len(events)} events")
+    for raw in events[:40]:
+        print(f"    {MatchEvent(**raw)}")
+
+    dest = Path(out) / (result.get("job_id") or f"cpu-{seed}")
+    dest.mkdir(parents=True, exist_ok=True)
+    if result.get("job_id"):
+        _pull_episode(result["job_id"], dest)
+
+    if video and result.get("replay"):
+        print("rendering replay...")
+        rendered = render.remote(result["replay"])
+        if not rendered.get("ok"):
+            print(f"  render failed: {rendered}")
+            return result
+        remote = rendered["mp4"].removeprefix("/data/")
+        local = dest / "video.mp4"
+        _download(remote, local)
+        print(f"  {local}  {rendered.get('mb')} MB in {rendered.get('seconds')}s")
+    return result
+
+
+@app.local_entrypoint()
+def mapelites(
+    gens: int = 8,
+    frames: int = 1800,
+    dry_run: bool = False,
+    model: str = "gpt-4o",
+    out: str = "archives/mapelites.json",
+):
+    """Evolve MeleeAgents with MAP-Elites. `make mapelites GENS=8`"""
+    import json
+    from pathlib import Path
+
+    from smashgym.map_elites import DryRunEmitter, OpenAIEmitter, run_map_elites
+
+    def evaluate(code: str, seed: int) -> dict:
+        return evaluate_agent.remote(code, seed, frames=frames)
+
+    def on_step(generation, elite, kept):
+        if elite is None:
+            print(f"  gen {generation}  skipped (eval failed)")
+            return
+        mark = "KEPT" if kept else "discard"
+        prefix = "seed" if generation == 0 else f"gen {generation}"
+        print(f"  {prefix}  {mark}  {elite.summary()}")
+
+    archive = run_map_elites(
+        evaluate,
+        DryRunEmitter() if dry_run else OpenAIEmitter(model=model),
+        generations=gens,
+        on_step=on_step,
+    )
+    print()
+    print(archive.grid())
+    path = Path(out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(archive.to_dict(), indent=2))
+    print(f"\nwrote {path}  ({len(archive)} elites)")
+    return archive.to_dict()

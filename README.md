@@ -130,7 +130,7 @@ If you're on Linux with Slippi installed:
 ```bash
 export DOLPHIN_PATH="$HOME/.config/Slippi Launcher/netplay"
 export ISO_PATH="/path/to/melee.iso"
-python -m uvicorn smashgym.api:app --host 0.0.0.0 --port 8000
+python -m uvicorn smashgym.env.api:app --host 0.0.0.0 --port 8000
 ```
 
 ## Saving Episodes
@@ -176,6 +176,51 @@ which here means Xvfb and Mesa rasterizing on the CPU. `--scale 1` renders at
 Melee's native 640x528 and runs at roughly realtime; each step up multiplies the
 pixel count and the wall time. Because the two live in different images, the server
 delegates `/render` to the render container rather than doing it inline.
+
+## SmashLab v0
+
+SmashLab runs an autonomous coding researcher against the whole-match API. The
+initial generic agent talks to any OpenAI-chat-compatible endpoint and performs
+work through persistent Python `repl` blocks. MAP-Elites remains a separate
+experiment under `smashgym.map_elites`.
+
+```bash
+python -m pip install -e '.[lab]'
+
+export SMASHGYM_URL="https://your-smashgym-server.modal.run"
+export SMASHGYM_MATCH_TOKEN="choose-a-secret"
+export OPENAI_API_KEY="..."
+
+# Pass the same token while deploying to protect match and artifact routes.
+SMASHGYM_MATCH_TOKEN="$SMASHGYM_MATCH_TOKEN" modal deploy scripts/deploy_modal.py
+
+smashlab run --run-id model-a --model your-model
+smashlab status model-a
+smashlab final-eval model-a --games 20
+```
+
+Run a second model with another run ID, then compare only the frozen
+submissions:
+
+```bash
+smashlab run --run-id model-b --model another-model
+smashlab compare model-a model-b --games 20
+```
+
+Each run is stored under `runs/<run-id>/`. `state.json` is atomically replaced,
+`events.jsonl` and `transcript.jsonl` preserve the trajectory, `versions/`
+contains content-addressed evaluated sources, and `final_submission.py` is the
+immutable submitted bot. Research budget state is owned by the harness, not by
+the agent workspace.
+
+Coding agents with native MCP support can launch `smashlab-mcp` over stdio with
+`SMASHLAB_RUN_ROOT`, `SMASHGYM_URL`, and the optional
+`SMASHGYM_MATCH_TOKEN` in the server environment.
+
+Use `smashlab smoke --fake` for a no-emulator wiring check, or
+`smashlab smoke --smashgym-url "$SMASHGYM_URL"` for the opt-in real Modal
+vertical slice. See [SMASHLAB.md](SMASHLAB.md) for the architecture and
+benchmark boundary.
 
 ## Notes
 

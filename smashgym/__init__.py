@@ -1,30 +1,33 @@
 """SmashGym: Super Smash Bros. Melee as a Gymnasium environment.
 
-`SmashEnv` is the env. OpenEnv (`MeleeEnvironment` / remote `MeleeEnv`) is the
-wrapper that serves it over a WebSocket. Exports are lazy so a client-only
-install does not need libmelee or Dolphin.
+`SmashEnv` is the env. MAP-Elites lives in `smashgym.map_elites`. Exports are
+lazy so a client-only install does not need libmelee or Dolphin.
 """
 
 import importlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from smashgym.client import MeleeEnv, SmashGymClient  # noqa: F401
+    from smashgym.map_elites import Archive, Elite, run_map_elites  # noqa: F401
     from smashgym.env import MeleeEnvironment, SmashEnv  # noqa: F401
-    from smashgym.models import (  # noqa: F401
+    from smashgym.env.client import MeleeEnv, SmashGymClient  # noqa: F401
+    from smashgym.env.models import (  # noqa: F401
         MeleeAction,
         MeleeObservation,
         MeleeState,
     )
 
 _EXPORTS = {
-    "MeleeAction": "smashgym.models",
-    "MeleeObservation": "smashgym.models",
-    "MeleeState": "smashgym.models",
-    "MeleeEnv": "smashgym.client",
-    "SmashGymClient": "smashgym.client",
+    "MeleeAction": "smashgym.env.models",
+    "MeleeObservation": "smashgym.env.models",
+    "MeleeState": "smashgym.env.models",
+    "MeleeEnv": "smashgym.env.client",
+    "SmashGymClient": "smashgym.env.client",
     "MeleeEnvironment": "smashgym.env",
     "SmashEnv": "smashgym.env",
+    "Archive": "smashgym.map_elites",
+    "Elite": "smashgym.map_elites",
+    "run_map_elites": "smashgym.map_elites",
 }
 
 __all__ = sorted(_EXPORTS)

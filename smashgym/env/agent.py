@@ -5,7 +5,7 @@ import re
 
 import melee
 
-from smashgym.models import DIRECTION, FACE_DIRECTION, Button, PlayerState
+from smashgym.env.models import DIRECTION, FACE_DIRECTION, Button, PlayerState
 
 BUTTONS: dict[str, melee.Button] = {
     name: getattr(melee.Button, f"BUTTON_{name}")

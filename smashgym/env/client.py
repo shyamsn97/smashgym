@@ -15,7 +15,7 @@ import httpx
 from openenv.core import EnvClient
 from openenv.core.client_types import StepResult
 
-from smashgym.models import (
+from smashgym.env.models import (
     MatchResult,
     MeleeAction,
     MeleeObservation,
@@ -73,6 +73,7 @@ class SmashGymClient:
         self,
         url: str = "http://localhost:8000",
         timeout: float = 300.0,
+        token: str | None = None,
     ):
         """
         Initialize the client.
@@ -83,10 +84,20 @@ class SmashGymClient:
         """
         self.url = url.rstrip("/")
         self.timeout = timeout
+        self.headers = {"Authorization": f"Bearer {token}"} if token else {}
+
+    def _http(self, timeout: float | None = None) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self.url,
+            timeout=self.timeout if timeout is None else timeout,
+            headers=self.headers,
+            # Modal's ASGI proxy retries long requests with 303 + a token.
+            follow_redirects=True,
+        )
 
     async def health(self) -> dict:
         """Check server health."""
-        async with httpx.AsyncClient(base_url=self.url, timeout=10.0) as client:
+        async with self._http(10.0) as client:
             resp = await client.get("/health")
             return resp.json()
 
@@ -103,7 +114,7 @@ class SmashGymClient:
         if isinstance(config, MatchConfig):
             config = config.to_dict()
 
-        async with httpx.AsyncClient(base_url=self.url, timeout=self.timeout) as client:
+        async with self._http() as client:
             resp = await client.post("/submit", json=config)
             resp.raise_for_status()
             return resp.json()["future_id"]
@@ -118,7 +129,7 @@ class SmashGymClient:
         Returns:
             Dict with status and result
         """
-        async with httpx.AsyncClient(base_url=self.url, timeout=self.timeout) as client:
+        async with self._http() as client:
             resp = await client.get(f"/result/{future_id}")
             resp.raise_for_status()
             return resp.json()
@@ -138,7 +149,7 @@ class SmashGymClient:
         Returns:
             MatchResult object
         """
-        async with httpx.AsyncClient(base_url=self.url, timeout=self.timeout) as client:
+        async with self._http() as client:
             while True:
                 resp = await client.get(f"/result/{future_id}")
                 resp.raise_for_status()
@@ -212,7 +223,7 @@ class SmashGymClient:
         """
         if isinstance(config, MatchConfig):
             config = config.to_dict()
-        async with httpx.AsyncClient(base_url=self.url, timeout=self.timeout) as client:
+        async with self._http() as client:
             resp = await client.post("/match", json=config)
             resp.raise_for_status()
             return MatchResult(**resp.json())
@@ -242,7 +253,7 @@ class SmashGymClient:
         lock = asyncio.Lock()
         gate = asyncio.Semaphore(max(1, concurrency))
 
-        async with httpx.AsyncClient(base_url=self.url, timeout=self.timeout) as client:
+        async with self._http() as client:
 
             async def one(index: int, payload: dict) -> None:
                 nonlocal done
@@ -259,7 +270,9 @@ class SmashGymClient:
                         if on_progress:
                             on_progress(done, len(payloads))
 
-            await asyncio.gather(*(one(i, payload) for i, payload in enumerate(payloads)))
+            await asyncio.gather(
+                *(one(i, payload) for i, payload in enumerate(payloads))
+            )
 
         return [result or MatchResult(error="missing result") for result in results]
 
@@ -307,7 +320,7 @@ class SmashGymClient:
 
     async def artifacts(self, job_id: str) -> dict:
         """List what the server saved for a match."""
-        async with httpx.AsyncClient(base_url=self.url, timeout=self.timeout) as client:
+        async with self._http() as client:
             resp = await client.get(f"/artifacts/{job_id}")
             resp.raise_for_status()
             return resp.json()
@@ -319,7 +332,7 @@ class SmashGymClient:
         server keeps the result and returns the existing one unless `force`.
         """
         timeout = max(self.timeout, 1800.0)
-        async with httpx.AsyncClient(base_url=self.url, timeout=timeout) as client:
+        async with self._http(timeout) as client:
             resp = await client.post(f"/render/{job_id}", params={"force": force})
             resp.raise_for_status()
             return resp.json()
@@ -349,7 +362,7 @@ class SmashGymClient:
         raise AssertionError("unreachable")
 
     async def _download_once(self, job_id: str, name: str, dest: Path) -> Path:
-        async with httpx.AsyncClient(base_url=self.url, timeout=self.timeout) as client:
+        async with self._http() as client:
             async with client.stream("GET", f"/artifacts/{job_id}/{name}") as resp:
                 resp.raise_for_status()
                 with open(dest, "wb") as f:

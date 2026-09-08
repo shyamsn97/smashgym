@@ -19,9 +19,9 @@ from helpers import make_state  # noqa: E402
 from openenv.core.env_server.http_server import create_app  # noqa: E402
 from test_env import FakeRunner, quiet  # noqa: E402
 
-import smashgym.env as env_module  # noqa: E402
+import smashgym.env.gym as env_module  # noqa: E402
 from smashgym.env import MeleeEnvironment  # noqa: E402
-from smashgym.models import MeleeAction, MeleeObservation  # noqa: E402
+from smashgym.env.models import MeleeAction, MeleeObservation  # noqa: E402
 
 
 @pytest.fixture

@@ -1,9 +1,8 @@
 """SmashGym HTTP/OpenEnv API, background jobs, and saved artifacts."""
 
 import asyncio
-import glob
+import hmac
 import inspect
-import json
 import logging
 import os
 import random
@@ -14,54 +13,38 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from openenv.core.env_server.http_server import create_app
 from pydantic import BaseModel
 
-from smashgym.env import MeleeEnvironment, config_from_env
-from smashgym.models import (
-    MatchResult,
-    MeleeAction,
-    MeleeObservation,
-    dump_json,
-    dump_obj,
+from smashgym.env.artifacts import (
+    ARTIFACT_ROOT,
+    REPLAY_NAME,
+    VIDEO_NAME,
+    find_replay,
+    write_artifacts,
 )
+from smashgym.env.models import MatchResult, MeleeAction, MeleeObservation
+from smashgym.env.openenv import MeleeEnvironment
+from smashgym.env.reward import config_from_env
 
 logger = logging.getLogger(__name__)
-
-ARTIFACT_ROOT = Path(os.getenv("ARTIFACT_DIR", "/data/matches"))
-REPLAY_NAME = "replay.slp"
-EVENTS_NAME = "events.json"
-RESULT_NAME = "result.json"
-VIDEO_NAME = "video.mp4"
 
 _JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _FILENAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 
 
-def find_replay(directory: str | Path) -> str | None:
-    """Return the newest Slippi replay in a directory."""
-    replays = glob.glob(os.path.join(str(directory), "*.slp"))
-    if not replays:
-        return None
-    return max(replays, key=os.path.getmtime)
-
-
-def write_artifacts(directory: Path, result: MatchResult) -> None:
-    """Save one match's replay, events, and result under fixed names."""
-    directory.mkdir(parents=True, exist_ok=True)
-    if result.replay_path:
-        source = Path(result.replay_path)
-        target = directory / REPLAY_NAME
-        if source.exists() and source != target:
-            source.replace(target)
-            result.replay_path = str(target)
-    result.saved = True
-    (directory / EVENTS_NAME).write_text(
-        json.dumps([dump_obj(event) for event in result.events], indent=2)
-    )
-    (directory / RESULT_NAME).write_text(dump_json(result))
+def require_match_token(request: Request) -> None:
+    """Protect match execution when SMASHGYM_MATCH_TOKEN is configured."""
+    expected = os.getenv("SMASHGYM_MATCH_TOKEN")
+    if not expected:
+        return
+    supplied = request.headers.get("authorization", "")
+    if not supplied.startswith("Bearer ") or not hmac.compare_digest(
+        supplied[7:], expected
+    ):
+        raise HTTPException(status_code=401, detail="invalid match token")
 
 
 def artifact_dir(job_id: str, root: Path = ARTIFACT_ROOT) -> Path:
@@ -108,7 +91,7 @@ def _run_match_worker(future_id: str, config: dict) -> MatchResult:
     try:
         import melee
 
-        from smashgym.engine import DolphinRunner, play_match
+        from smashgym.env.engine import DolphinRunner, play_match
 
         seed = int(config.get("seed", 0))
         random.seed(seed)
@@ -182,13 +165,16 @@ class SmashGymServer:
         self.attach(self.app)
 
     def attach(self, app: FastAPI, health_path: str = "/health") -> FastAPI:
-        app.post("/submit")(self.submit)
-        app.get("/result/{future_id}")(self.get_result)
-        app.post("/match", response_model=MatchResult)(self.run_match)
+        protected = [Depends(require_match_token)]
+        app.post("/submit", dependencies=protected)(self.submit)
+        app.get("/result/{future_id}", dependencies=protected)(self.get_result)
+        app.post("/match", response_model=MatchResult, dependencies=protected)(
+            self.run_match
+        )
         app.get(health_path)(self.health)
-        app.get("/artifacts/{job_id}")(self.list_artifacts)
-        app.get("/artifacts/{job_id}/{name}")(self.get_artifact)
-        app.post("/render/{job_id}")(self.render)
+        app.get("/artifacts/{job_id}", dependencies=protected)(self.list_artifacts)
+        app.get("/artifacts/{job_id}/{name}", dependencies=protected)(self.get_artifact)
+        app.post("/render/{job_id}", dependencies=protected)(self.render)
         return app
 
     async def _sync(self) -> None:
@@ -222,16 +208,12 @@ class SmashGymServer:
 
     async def submit(self, config: MatchConfig) -> RemoteFuture:
         future_id = uuid.uuid4().hex[:8]
-        self.futures[future_id] = RemoteFuture(
-            future_id=future_id, status="running"
-        )
+        self.futures[future_id] = RemoteFuture(future_id=future_id, status="running")
         loop = asyncio.get_event_loop()
         future = loop.run_in_executor(
             self.executor, _run_match_worker, future_id, self._config_dict(config)
         )
-        future.add_done_callback(
-            lambda done: self._on_match_done(future_id, done)
-        )
+        future.add_done_callback(lambda done: self._on_match_done(future_id, done))
         return self.futures[future_id]
 
     async def get_result(self, future_id: str) -> RemoteFuture:
