@@ -10,20 +10,20 @@ pytest.importorskip("melee", reason="smashgym.env.models needs libmelee")
 from fastapi import HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from smashgym.env.artifacts import EVENTS_NAME, RESULT_NAME  # noqa: E402
+from smashgym.env.api import SmashGymServer  # noqa: E402
 from smashgym.env.api import (  # noqa: E402
     REPLAY_NAME,
-    SmashGymServer,
     artifact_dir,
     artifact_path,
     write_artifacts,
 )
+from smashgym.env.artifacts import MATCH_NAME  # noqa: E402
 from smashgym.env.models import EventType, MatchEvent, MatchResult  # noqa: E402
 
 
-def make_result(job_id="abc123") -> MatchResult:
+def make_result(remote_job_id="abc123") -> MatchResult:
     return MatchResult(
-        job_id=job_id,
+        remote_job_id=remote_job_id,
         winner=1,
         frames_played=1800,
         events=[
@@ -40,23 +40,22 @@ def test_write_artifacts_collects_everything(tmp_path):
     slp.write_bytes(b"fake replay")
 
     result = make_result()
-    result.replay_path = str(slp)
-    write_artifacts(directory, result)
+    write_artifacts(directory, result, slp)
 
     assert (directory / REPLAY_NAME).read_bytes() == b"fake replay"
     assert not slp.exists(), "the timestamped original should have been renamed"
-    assert result.replay_path == str(directory / REPLAY_NAME)
-
-    events = json.loads((directory / EVENTS_NAME).read_text())
-    assert [e["frame"] for e in events] == [120, 900]
-    assert json.loads((directory / RESULT_NAME).read_text())["winner"] == 1
+    assert result.replay_available is True
+    match = json.loads((directory / MATCH_NAME).read_text())
+    assert [event["frame"] for event in match["events"]] == [120, 900]
+    assert match["winner"] == 1
+    assert {path.name for path in directory.iterdir()} == {MATCH_NAME, REPLAY_NAME}
 
 
 def test_write_artifacts_without_a_replay(tmp_path):
     """A failed match still has events worth keeping."""
     directory = tmp_path / "job"
     write_artifacts(directory, make_result())
-    assert (directory / EVENTS_NAME).is_file()
+    assert (directory / MATCH_NAME).is_file()
     assert not (directory / REPLAY_NAME).exists()
 
 
@@ -94,10 +93,10 @@ async def test_endpoints_serve_saved_files(tmp_path):
     directory = tmp_path / "job1"
     directory.mkdir()
     (directory / REPLAY_NAME).write_bytes(b"slp bytes")
-    (directory / EVENTS_NAME).write_text("[]")
+    (directory / MATCH_NAME).write_text("{}")
 
     listing = await server.list_artifacts("job1")
-    assert {f["name"] for f in listing["files"]} == {REPLAY_NAME, EVENTS_NAME}
+    assert {f["name"] for f in listing["files"]} == {REPLAY_NAME, MATCH_NAME}
 
     response = await server.get_artifact("job1", REPLAY_NAME)
     assert Path(response.path) == directory / REPLAY_NAME
@@ -154,7 +153,7 @@ def test_match_artifacts_support_optional_bearer_auth(tmp_path, monkeypatch):
     server = SmashGymServer(max_workers=1, artifact_root=tmp_path)
     directory = tmp_path / "job1"
     directory.mkdir()
-    (directory / EVENTS_NAME).write_text("[]")
+    (directory / MATCH_NAME).write_text("{}")
 
     with TestClient(server.app) as client:
         assert client.get("/artifacts/job1").status_code == 401

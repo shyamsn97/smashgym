@@ -30,10 +30,19 @@ server = [
     "fastapi",
     "uvicorn[standard]",
     "numpy",
+    "pillow",
 ]
 render = ["py-slippi"]
-evolve = ["openai"]
-lab = ["mcp>=1.0"]
+# Composable Gym wrappers (frames, vectors, MultiDiscrete actions, recording).
+wrappers = ["gymnasium", "numpy", "pillow"]
+# DecisionGym integration (`as_decision_env`, TransformersDecisionPolicy, GRPO/RLOO).
+# Install decisiongym separately from https://github.com/shyamsn97/jevgym if not on PyPI.
+decision = [
+    "gymnasium",
+    "numpy",
+    "pillow",
+]
+prime = ["verifiers"]
 dev = ["pytest", "pytest-asyncio", "black", "isort", "flake8"]
 
 [project.scripts]
@@ -41,11 +50,16 @@ dev = ["pytest", "pytest-asyncio", "black", "isort", "flake8"]
 # canonical app inside the smashgym package.
 server = "smashgym.env.api:main"
 smashgym-server = "smashgym.env.api:main"
-smashlab = "smashgym.lab.cli:main"
-smashlab-mcp = "smashgym.lab.mcp:main"
+smashgym-bot-server = "smashgym.env.api:bot_main"
+
+[project.entry-points."gymnasium.envs"]
+smashgym_bots = "smashgym.env.bot_env:register_bot_env"
 
 [tool.setuptools.packages.find]
 include = ["smashgym*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.isort]
+profile = "black"

@@ -81,13 +81,13 @@ def main() -> None:
         print(f"ended because: {result.metadata.get('reason')}")
 
         state = env.state()
-        if not state.job_id:
+        if not state.remote_job_id:
             print("\nnothing saved; start the environment with SMASHGYM_SAVE=1")
             return
 
-        out = Path(args.out) / state.job_id
+        out = Path(args.out) / state.remote_job_id
         print(f"\nfetching artifacts into {out} ...")
-        env.save_episode(state.job_id, out, video=args.video)
+        env.save_episode(state.remote_job_id, out, video=args.video)
         for path in sorted(out.iterdir()):
             print(f"  {path.name:<14} {path.stat().st_size / 1024:>8.0f} KB")
 

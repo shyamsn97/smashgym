@@ -1,4 +1,4 @@
-.PHONY: help rollout videos pull deploy bench mapelites smashlab-smoke test lint install clean clean-build clean-pyc clean-test
+.PHONY: help rollout videos pull deploy bench train test lint install clean clean-build clean-pyc clean-test
 .DEFAULT_GOAL := help
 
 N ?= 8
@@ -47,11 +47,8 @@ deploy: ## deploy the OpenEnv HTTP/WS server
 bench: ## time a SmashEnv reset vs step on Modal
 	$(MODAL) run scripts/deploy_modal.py::bench
 
-mapelites: ## LLM MAP-Elites vs CPU (make mapelites GENS=8; DRY=1 skips OpenAI)
-	$(MODAL) run scripts/deploy_modal.py::mapelites --gens $(GENS) $(if $(DRY),--dry-run,)
-
-smashlab-smoke: ## one real SmashLab evaluation and frozen submission
-	python -m smashgym.lab.cli smoke --smashgym-url "$(SMASHGYM_URL)"
+train: ## GRPO bot self-play on Modal (make train STEPS=10)
+	$(MODAL) run scripts/deploy_modal.py::train --steps $(STEPS) --group-size $(N)
 
 clean: clean-build clean-pyc clean-test ## remove all build, test, coverage and Python artifacts
 

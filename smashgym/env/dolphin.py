@@ -76,6 +76,53 @@ class ConnectFailed(Exception):
     """Raised when we fail to connect to the console."""
 
 
+GAME_WINDOW = "^Dolphin$"
+MENU_WINDOW = "^Faster Melee"
+
+
+def _set_ini(path: str, section: str, values: dict[str, str]) -> None:
+    import configparser
+
+    config = configparser.ConfigParser()
+    config.optionxform = str
+    config.read(path)
+    if not config.has_section(section):
+        config.add_section(section)
+    for key, value in values.items():
+        config.set(section, key, value)
+    with open(path, "w") as handle:
+        config.write(handle)
+
+
+def _place_windows(console: melee.Console) -> None:
+    """Draw the game in its own window, separate from the menu, with no overlays."""
+    config = console._get_dolphin_config_path()
+    _set_ini(os.path.join(config, "Dolphin.ini"), "Display", {"RenderToMain": "False"})
+    _set_ini(os.path.join(config, "GFX.ini"), "Settings", {"ShowFPS": "False"})
+
+
+def show_game_window() -> bool:
+    """Put a rendering Dolphin's game window above its menu window.
+
+    There is no window manager on the virtual display, so stacking is whatever
+    we ask for. True once the game window exists.
+    """
+    import subprocess
+
+    def search(title: str) -> list[str]:
+        return subprocess.run(
+            ["xdotool", "search", "--name", title],
+            capture_output=True, text=True, check=False,
+        ).stdout.split()
+
+    for window in search(MENU_WINDOW):
+        subprocess.run(["xdotool", "windowmove", window, "5000", "5000"], check=False)
+    games = search(GAME_WINDOW)
+    for window in games:
+        subprocess.run(["xdotool", "windowraise", window], check=False)
+    return bool(games)
+
+
 class Dolphin:
 
     def __init__(
@@ -184,6 +231,8 @@ class Dolphin:
         )
         atexit.register(console.stop)
         self.console = console
+        if console_kwargs.get("gfx_backend") not in (None, "", "Null"):
+            _place_windows(console)
 
         self.controllers: Mapping[int, melee.Controller] = {}
         self._menuing_controllers: list[tuple[melee.Controller, CPU | AI]] = []

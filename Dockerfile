@@ -12,6 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DOLPHIN_PATH=/opt/slippi/netplay \
     ISO_PATH=/data/melee.iso \
     ARTIFACT_DIR=/data/matches \
+    SMASHGYM_POOL_PATH=/data/matches/pool.json \
     LD_LIBRARY_PATH=/opt/slippi/netplay/lib \
     DISPLAY=:99
 
@@ -51,3 +52,5 @@ COPY smashgym ./smashgym
 EXPOSE 8000
 
 CMD ["sh", "-c", "Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 & exec python3.11 -m uvicorn smashgym.env.api:app --host 0.0.0.0 --port 8000"]
+# Bot-as-action self-play server instead:
+#   smashgym-bot-server

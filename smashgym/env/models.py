@@ -19,12 +19,11 @@ except ImportError:
             **kwargs,
         )
 
+
 try:
-    from openenv.core.env_server.types import (
-        Action as OpenEnvAction,
-        Observation as OpenEnvObservation,
-        State as OpenEnvState,
-    )
+    from openenv.core.env_server.types import Action as OpenEnvAction
+    from openenv.core.env_server.types import Observation as OpenEnvObservation
+    from openenv.core.env_server.types import State as OpenEnvState
 except ImportError:
     # Results and timeout helpers remain usable in lightweight installations.
     OpenEnvAction = OpenEnvObservation = OpenEnvState = BaseModel
@@ -66,6 +65,7 @@ class Button(Enum):
     B = "b"
     X = "x"
     Y = "y"
+    Z = "z"
     L = "l"
     R = "r"
 
@@ -273,6 +273,37 @@ class ActionStat(BaseModel):
         return f"{self.action}: {self.pct:.1f}% ({self.count}){dmg_str}"
 
 
+class PrimitiveStat(BaseModel):
+    """Lifecycle and outcome totals for one semantic primitive."""
+
+    primitive: str
+    requests: int = 0
+    legal_starts: int = 0
+    illegal_starts: int = 0
+    completions: int = 0
+    failures: int = 0
+    preemptions: int = 0
+    timeouts: int = 0
+    hits: int = 0
+    whiffs: int = 0
+    damage: float = 0.0
+    stocks: int = 0
+    active_frames: int = 0
+
+
+class PolicyEvent(BaseModel):
+    """A transition in semantic primitive execution."""
+
+    frame: int
+    player: int
+    primitive: str
+    chosen_move: str | None = None
+    status: str
+    phase: str
+    reason: str = ""
+    parameters: dict = Field(default_factory=dict)
+
+
 class EventType(str, Enum):
     """Types of match events."""
 
@@ -413,12 +444,16 @@ class PlayerStats(BaseModel):
     slow_frames: int = 0
     slow_frame_pct: float = 0.0
     act_errors: int = 0
+    primitive_errors: int = 0
 
     # Top damaging inputs (sorted by damage dealt)
     top_inputs: list[InputStat] = Field(default_factory=list)
 
     # Top action states (sorted by damage dealt)
     top_actions: list[ActionStat] = Field(default_factory=list)
+
+    # Semantic-agent primitive lifecycle and outcomes
+    primitive_stats: list[PrimitiveStat] = Field(default_factory=list)
 
     def __str__(self) -> str:
         lines = [
@@ -444,15 +479,25 @@ class PlayerStats(BaseModel):
         return "\n".join(lines)
 
 
+class RuntimeManifest(BaseModel):
+    """Evaluator runtime identity attached to every match result."""
+
+    agent_api: str = "legacy-v1"
+    botkit_version: str = ""
+    botkit_digest: str = ""
+    libmelee_version: str = ""
+
+
 class MatchResult(BaseModel):
     """Summary of a completed match."""
 
     # Core
-    job_id: str | None = None
-    """Server-side match id. Needed to fetch this match's saved artifacts."""
+    remote_job_id: str | None = None
+    """Server-side execution id used only to fetch remote artifacts."""
     winner: int | None = None
     frames_played: int = 0
     duration_seconds: float = 0.0
+    runtime_manifest: RuntimeManifest = Field(default_factory=RuntimeManifest)
 
     # Player stats
     p1: PlayerStats = Field(default_factory=PlayerStats)
@@ -460,13 +505,10 @@ class MatchResult(BaseModel):
 
     # Match events timeline
     events: list[MatchEvent] = Field(default_factory=list)
+    policy_events: list[PolicyEvent] = Field(default_factory=list)
 
-    # Replay
-    replay_path: str | None = None
-    """Where the .slp landed on the server."""
-    saved: bool = False
-    """True when this match's files were collected under its job id, and so can be
-    fetched from the server by job id alone. Set by running with save=True."""
+    replay_available: bool = False
+    """Whether a finalized replay.slp exists in remote artifact storage."""
 
     # Error
     error: str | None = None
@@ -509,8 +551,8 @@ class MatchResult(BaseModel):
                 for event in key_events:
                     lines.append(str(event))
 
-        if self.replay_path:
-            lines.append(f"\nReplay: {self.replay_path}")
+        if self.replay_available:
+            lines.append("\nReplay: available")
         if self.error:
             lines.append(f"\nError: {self.error}")
         if self.traceback:
@@ -557,6 +599,10 @@ class MeleeAction(OpenEnvAction):
     buttons: list[ButtonName] = Field(default_factory=list)
     shoulder: float = Field(0.0, ge=0.0, le=1.0)
     hold_frames: int = Field(1, ge=1, le=MAX_HOLD_FRAMES)
+    p2_action: "MeleeAction | None" = None
+
+
+MeleeAction.model_rebuild()
 
 
 class MeleeObservation(OpenEnvObservation):
@@ -566,12 +612,14 @@ class MeleeObservation(OpenEnvObservation):
     me: PlayerState | None = None
     opponent: PlayerState | None = None
     winner: int | None = None
+    screen: str | None = None
+    """Base64 PNG of the game screen, when the episode was reset with render=True."""
 
 
 class MeleeState(OpenEnvState):
     """Episode-level state outside the observation stream."""
 
-    job_id: str | None = None
+    remote_job_id: str | None = None
     frames: int = 0
     character: str = ""
     opponent: str = ""
@@ -579,4 +627,39 @@ class MeleeState(OpenEnvState):
     stage: str = ""
     done: bool = False
     winner: int | None = None
+    total_reward: float = 0.0
+
+
+class BotAction(OpenEnvAction):
+    """One coding bot: a Python `MeleeAgent` module as source."""
+
+    source: str = ""
+
+
+class BotObservation(OpenEnvObservation):
+    """Match-level observation after a bot is submitted or an opponent is sampled."""
+
+    opponent_digest: str = ""
+    candidate_digest: str = ""
+    pool_size: int = 1
+    wins: int = 0
+    losses: int = 0
+    draws: int = 0
+    kills: int = 0
+    deaths: int = 0
+    damage_dealt: float = 0.0
+    damage_taken: float = 0.0
+    act_errors: int = 0
+    crashed: bool = False
+
+
+class BotState(OpenEnvState):
+    """Episode-level state for bot-as-action self-play."""
+
+    episode_id: str | None = None
+    step_count: int = 0
+    pool_size: int = 1
+    opponent_digest: str = ""
+    candidate_digest: str = ""
+    done: bool = False
     total_reward: float = 0.0

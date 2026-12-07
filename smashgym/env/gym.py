@@ -11,7 +11,8 @@ import melee
 import numpy as np
 from gymnasium import spaces
 
-from smashgym.env.engine import DolphinRunner, Episode, Frame, FrameDelta, OTHER
+from smashgym.env.engine import OTHER, DolphinRunner, Episode, Frame, FrameDelta
+from smashgym.env.models import MAX_HOLD_FRAMES, MatchResult, MeleeState
 from smashgym.env.opponent import Opponent
 from smashgym.env.reward import (
     BUTTONS,
@@ -20,7 +21,9 @@ from smashgym.env.reward import (
     coerce_action,
     shaped_reward,
 )
-from smashgym.env.models import MAX_HOLD_FRAMES, MatchResult, MeleeState
+
+
+SCREEN_WIDTH = 224
 
 
 def _player_space() -> spaces.Dict:
@@ -61,8 +64,11 @@ class SmashEnv(gym.Env):
         iso_path: str | None = None,
         emulation_speed: float = 1.0,
         enable_ffw: bool = True,
+        render: bool = False,
     ):
         super().__init__()
+        self.render_screen = render
+        self._menu_hidden = False
         self.character = character
         self.opponent_spec = opponent
         self.opponent_character = opponent_character
@@ -103,6 +109,7 @@ class SmashEnv(gym.Env):
 
         self._episode: Episode | None = None
         self._opponent = Opponent.parse(opponent, opponent_character)
+        self._opponent_runtime = None
         self._episode_id: str | None = None
         self._directory: Path | None = None
         self._result: MatchResult | None = None
@@ -117,7 +124,8 @@ class SmashEnv(gym.Env):
         would be faster, but only matters if boot turns out to dominate episode
         length; measure before optimising.
 
-        `options` may include `episode_id`.
+        `options` may include `episode_id`, and may override `opponent`,
+        `stocks`, `max_frames`, and `save` for this and later episodes.
         """
         super().reset(seed=seed)
         self.close()
@@ -126,6 +134,12 @@ class SmashEnv(gym.Env):
             random.seed(seed)
 
         options = options or {}
+        self.opponent_spec = options.get("opponent", self.opponent_spec)
+        self.stocks = options.get("stocks", self.stocks)
+        self.max_frames = options.get("max_frames", self.max_frames)
+        self.save = options.get("save", self.save)
+        self.render_screen = options.get("render", self.render_screen)
+        self._menu_hidden = False
         self._episode_id = options.get("episode_id") or uuid.uuid4().hex[:8]
         self._steps = 0
         self._total_reward = 0.0
@@ -150,14 +164,32 @@ class SmashEnv(gym.Env):
             max_frames=self.max_frames,
             enable_ffw=self.enable_ffw,
             cpu_level=self._opponent.level or 9,
+            render=self.render_screen,
         )
         self._episode = Episode(runner, self._episode_id)
+        opponent_name = (
+            type(self._opponent.agent).__name__
+            if self._opponent.agent is not None
+            else self.opponent_spec
+        )
         states = self._episode.start(
             self.character,
             self._opponent.character,
-            names={1: "policy", 2: self.opponent_spec},
+            names={1: "policy", 2: opponent_name},
             cpu_opponent=self._opponent.cpu,
         )
+        self._opponent_runtime = None
+        from smashgym.policy.bot import MeleeAgentV2, SemanticAgentRuntime
+
+        if isinstance(self._opponent.agent, MeleeAgentV2):
+            self._opponent_runtime = SemanticAgentRuntime(
+                self._opponent.agent,
+                player=OTHER[POLICY],
+                opponent_character=self.character,
+                stage=self.stage,
+                frame_data=melee.FrameData(),
+                melee_module=melee,
+            )
         obs, info = self._observe(Frame(states, False, 0), reward=0.0)
         return obs, info
 
@@ -173,26 +205,45 @@ class SmashEnv(gym.Env):
         controller = self._episode.controllers[POLICY]
         controller.apply(action)
 
+        p2_controller = None
+        if action.p2_action is not None:
+            p2_controller = self._episode.controllers.get(OTHER[POLICY])
+            if p2_controller is not None:
+                p2_controller.apply(action.p2_action)
+
         reward = 0.0
+        p2_reward = 0.0
         held = FrameDelta()
         frame = None
         for _ in range(action.hold_frames):
             controller.flush()
-            self._drive_opponent()
+            if p2_controller is not None:
+                p2_controller.flush()
+            else:
+                self._drive_opponent()
             frame = self._episode.advance()
+            if self._opponent_runtime is not None:
+                opponent = OTHER[POLICY]
+                self._opponent_runtime.observe_outcome(
+                    frame.delta.dealt(opponent),
+                    frame.delta.taken(opponent),
+                    frame.delta.stocks_lost[POLICY] > 0,
+                )
             held += frame.delta
             reward += self.reward_fn(frame.delta, POLICY)
+            p2_reward += self.reward_fn(frame.delta, OTHER[POLICY])
             if frame.done:
                 break
 
         truncated = bool(frame.done and self._ended_on_time_limit())
         terminated = bool(frame.done and not truncated)
         if frame.done:
-            reward += self._terminal_reward(frame.winner)
+            reward += self._terminal_reward(frame.winner, POLICY)
+            p2_reward += self._terminal_reward(frame.winner, OTHER[POLICY])
             self._finish()
 
         self._total_reward += reward
-        obs, info = self._observe(frame, reward, held)
+        obs, info = self._observe(frame, reward, held, p2_reward=p2_reward)
         return obs, reward, terminated, truncated, info
 
     @property
@@ -201,7 +252,7 @@ class SmashEnv(gym.Env):
         return MeleeState(
             episode_id=self._episode_id,
             step_count=self._steps,
-            job_id=self._episode_id if self.save else None,
+            remote_job_id=self._episode_id if self.save else None,
             frames=episode.frames if episode else 0,
             character=self.character,
             opponent=self.opponent_spec,
@@ -234,15 +285,27 @@ class SmashEnv(gym.Env):
         if agent is None or states is None or controller is None:
             return
         try:
-            agent.act(states[OTHER[POLICY]], states[POLICY], controller)
+            if self._opponent_runtime is not None:
+                self._opponent_runtime.step(
+                    self._episode.frames,
+                    states[OTHER[POLICY]],
+                    states[POLICY],
+                    controller,
+                )
+            else:
+                agent.act(states[OTHER[POLICY]], states[POLICY], controller)
         except Exception:
             self._opponent_errors += 1
+            if self._opponent_runtime is not None:
+                from smashgym.env.models import MeleeAction
+
+                controller.apply(MeleeAction())
         controller.flush()
 
-    def _terminal_reward(self, winner: int) -> float:
-        if winner == POLICY:
+    def _terminal_reward(self, winner: int, player: int = POLICY) -> float:
+        if winner == player:
             return WIN_REWARD
-        if winner == OTHER[POLICY]:
+        if winner == OTHER[player]:
             return -WIN_REWARD
         return 0.0
 
@@ -254,15 +317,23 @@ class SmashEnv(gym.Env):
         if self._directory is not None:
             from smashgym.env.artifacts import find_replay, write_artifacts
 
-            self._result.replay_path = find_replay(self._directory)
-            write_artifacts(self._directory, self._result)
+            write_artifacts(
+                self._directory,
+                self._result,
+                find_replay(self._directory),
+            )
 
     def _ended_on_time_limit(self) -> bool:
         runner = self._episode.runner
         return runner.frames_played >= runner.max_frames
 
     def _observe(
-        self, frame: Frame, reward: float, delta: FrameDelta | None = None
+        self,
+        frame: Frame,
+        reward: float,
+        delta: FrameDelta | None = None,
+        *,
+        p2_reward: float = 0.0,
     ) -> tuple[dict, dict]:
         states = frame.states or {}
         delta = delta if delta is not None else FrameDelta()
@@ -273,12 +344,13 @@ class SmashEnv(gym.Env):
             "stocks_taken": delta.stocks_lost[OTHER[POLICY]],
             "stocks_lost": delta.stocks_lost[POLICY],
             "reward": reward,
+            "p2_reward": p2_reward,
         }
         if frame.done:
             info["reason"] = (
                 "frame_limit" if self._ended_on_time_limit() else "match_end"
             )
-            info["job_id"] = self._episode_id if self.save else None
+            info["remote_job_id"] = self._episode_id if self.save else None
             info["opponent_errors"] = self._opponent_errors
 
         obs = {
@@ -287,4 +359,27 @@ class SmashEnv(gym.Env):
             "opponent": states.get(OTHER[POLICY]),
             "winner": frame.winner if frame.done else None,
         }
+        if self.render_screen and not frame.done:
+            obs["screen"] = self._screen()
         return obs, info
+
+    def _screen(self) -> str:
+        """The Dolphin window as a base64 JPEG, `SCREEN_WIDTH` pixels wide."""
+        import base64
+        import io
+
+        from PIL import ImageGrab
+
+        from smashgym.env.dolphin import show_game_window
+
+        if not self._menu_hidden:
+            self._menu_hidden = show_game_window()
+        image = ImageGrab.grab(xdisplay=os.environ.get("DISPLAY", ":99"))
+        box = image.getbbox()
+        if box:
+            image = image.crop(box)
+        height = round(image.height * SCREEN_WIDTH / image.width)
+        image = image.resize((SCREEN_WIDTH, height))
+        buffer = io.BytesIO()
+        image.convert("RGB").save(buffer, format="JPEG", quality=85)
+        return base64.b64encode(buffer.getvalue()).decode()

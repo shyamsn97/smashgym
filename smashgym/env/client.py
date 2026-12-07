@@ -5,7 +5,6 @@ with reset / step / state. `SmashGymClient` is the older whole-match REST API.
 """
 
 import asyncio
-import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +20,6 @@ from smashgym.env.models import (
     MeleeObservation,
     MeleeState,
     dump_json,
-    dump_obj,
 )
 
 
@@ -103,13 +101,13 @@ class SmashGymClient:
 
     async def submit(self, config: MatchConfig | dict) -> str:
         """
-        Submit a match and return the future_id immediately.
+        Submit a match and return its remote_job_id immediately.
 
         Args:
             config: MatchConfig or dict with match configuration
 
         Returns:
-            future_id to poll for result
+            remote_job_id to poll for result
         """
         if isinstance(config, MatchConfig):
             config = config.to_dict()
@@ -117,33 +115,33 @@ class SmashGymClient:
         async with self._http() as client:
             resp = await client.post("/submit", json=config)
             resp.raise_for_status()
-            return resp.json()["future_id"]
+            return resp.json()["remote_job_id"]
 
-    async def get_result(self, future_id: str) -> dict:
+    async def get_result(self, remote_job_id: str) -> dict:
         """
-        Get result for a future_id.
+        Get result for a remote_job_id.
 
         Args:
-            future_id: ID returned from submit()
+            remote_job_id: ID returned from submit()
 
         Returns:
             Dict with status and result
         """
         async with self._http() as client:
-            resp = await client.get(f"/result/{future_id}")
+            resp = await client.get(f"/result/{remote_job_id}")
             resp.raise_for_status()
             return resp.json()
 
     async def wait_for_result(
         self,
-        future_id: str,
+        remote_job_id: str,
         poll_interval: float = 0.5,
     ) -> MatchResult:
         """
         Wait for a match to complete and return the result.
 
         Args:
-            future_id: ID returned from submit()
+            remote_job_id: ID returned from submit()
             poll_interval: Seconds between polls
 
         Returns:
@@ -151,7 +149,7 @@ class SmashGymClient:
         """
         async with self._http() as client:
             while True:
-                resp = await client.get(f"/result/{future_id}")
+                resp = await client.get(f"/result/{remote_job_id}")
                 resp.raise_for_status()
                 data = resp.json()
 
@@ -207,8 +205,8 @@ class SmashGymClient:
             replay_dir=replay_dir,
             seed=seed,
         )
-        future_id = await self.submit(config)
-        return await self.wait_for_result(future_id)
+        remote_job_id = await self.submit(config)
+        return await self.wait_for_result(remote_job_id)
 
     async def match(self, config: MatchConfig | dict) -> MatchResult:
         """Run one match in a single request, without submit-then-poll.
@@ -318,14 +316,14 @@ class SmashGymClient:
     # Saved matches
     # -------------------------------------------------------------------------
 
-    async def artifacts(self, job_id: str) -> dict:
+    async def artifacts(self, remote_job_id: str) -> dict:
         """List what the server saved for a match."""
         async with self._http() as client:
-            resp = await client.get(f"/artifacts/{job_id}")
+            resp = await client.get(f"/artifacts/{remote_job_id}")
             resp.raise_for_status()
             return resp.json()
 
-    async def render(self, job_id: str, force: bool = False) -> dict:
+    async def render(self, remote_job_id: str, force: bool = False) -> dict:
         """Ask the server to render this match's replay to video.
 
         Rendering is much slower than a match — it has to draw every frame — so the
@@ -333,13 +331,15 @@ class SmashGymClient:
         """
         timeout = max(self.timeout, 1800.0)
         async with self._http(timeout) as client:
-            resp = await client.post(f"/render/{job_id}", params={"force": force})
+            resp = await client.post(
+                f"/render/{remote_job_id}", params={"force": force}
+            )
             resp.raise_for_status()
             return resp.json()
 
     async def download(
         self,
-        job_id: str,
+        remote_job_id: str,
         name: str,
         dest: Path,
         attempts: int = 8,
@@ -353,7 +353,7 @@ class SmashGymClient:
         dest.parent.mkdir(parents=True, exist_ok=True)
         for attempt in range(attempts):
             try:
-                return await self._download_once(job_id, name, dest)
+                return await self._download_once(remote_job_id, name, dest)
             except httpx.HTTPStatusError as exc:
                 last = attempt == attempts - 1
                 if exc.response.status_code != 404 or last:
@@ -361,9 +361,11 @@ class SmashGymClient:
                 await asyncio.sleep(delay)
         raise AssertionError("unreachable")
 
-    async def _download_once(self, job_id: str, name: str, dest: Path) -> Path:
+    async def _download_once(self, remote_job_id: str, name: str, dest: Path) -> Path:
         async with self._http() as client:
-            async with client.stream("GET", f"/artifacts/{job_id}/{name}") as resp:
+            async with client.stream(
+                "GET", f"/artifacts/{remote_job_id}/{name}"
+            ) as resp:
                 resp.raise_for_status()
                 with open(dest, "wb") as f:
                     async for chunk in resp.aiter_bytes():
@@ -394,22 +396,24 @@ class SmashGymClient:
         directory = Path(out_dir)
         directory.mkdir(parents=True, exist_ok=True)
 
-        (directory / "result.json").write_text(dump_json(result))
-        (directory / "events.json").write_text(
-            json.dumps([dump_obj(e) for e in result.events], indent=2)
-        )
+        (directory / "match.json").write_text(dump_json(result))
         (directory / "summary.txt").write_text(str(result))
 
-        if not result.saved or not result.job_id:
+        if not result.remote_job_id:
             raise ValueError(
                 "this match kept no server-side files to fetch; "
                 "run it with save=True to get the replay"
             )
 
-        await self.download(result.job_id, "replay.slp", directory / "replay.slp")
+        if result.replay_available:
+            await self.download(
+                result.remote_job_id, "replay.slp", directory / "replay.slp"
+            )
         if video:
-            await self.render(result.job_id)
-            await self.download(result.job_id, "video.mp4", directory / "video.mp4")
+            await self.render(result.remote_job_id)
+            await self.download(
+                result.remote_job_id, "video.mp4", directory / "video.mp4"
+            )
 
         return directory
 
@@ -529,7 +533,7 @@ class MeleeEnv(EnvClient[MeleeAction, MeleeObservation, MeleeState]):
 
     def save_episode(
         self,
-        job_id: str,
+        remote_job_id: str,
         out_dir: str | Path,
         video: bool = False,
         attempts: int = 8,
@@ -542,13 +546,20 @@ class MeleeEnv(EnvClient[MeleeAction, MeleeObservation, MeleeState]):
         with httpx.Client(
             base_url=self.http_url, timeout=self.artifact_timeout_s
         ) as http:
+            listing = self._episode_listing(http, remote_job_id, attempts, delay)
             if video:
-                http.post(f"/render/{job_id}").raise_for_status()
-
-            listing = self._episode_listing(http, job_id, attempts, delay)
+                for attempt in range(attempts):
+                    response = http.post(f"/render/{remote_job_id}")
+                    if response.status_code != 404 or attempt == attempts - 1:
+                        response.raise_for_status()
+                        break
+                    time.sleep(delay)
+                listing = self._episode_listing(http, remote_job_id, attempts, delay)
             for entry in listing.get("files", []):
                 name = entry["name"]
-                with http.stream("GET", f"/artifacts/{job_id}/{name}") as response:
+                with http.stream(
+                    "GET", f"/artifacts/{remote_job_id}/{name}"
+                ) as response:
                     response.raise_for_status()
                     with open(directory / name, "wb") as file:
                         for chunk in response.iter_bytes():
@@ -558,15 +569,15 @@ class MeleeEnv(EnvClient[MeleeAction, MeleeObservation, MeleeState]):
 
     @staticmethod
     def _episode_listing(
-        http: httpx.Client, job_id: str, attempts: int, delay: float
+        http: httpx.Client, remote_job_id: str, attempts: int, delay: float
     ) -> Dict[str, Any]:
         for attempt in range(attempts):
-            response = http.get(f"/artifacts/{job_id}")
+            response = http.get(f"/artifacts/{remote_job_id}")
             if response.status_code != 404:
                 response.raise_for_status()
                 return response.json()
             if attempt < attempts - 1:
                 time.sleep(delay)
         raise FileNotFoundError(
-            f"no artifacts for {job_id}; was the environment created with save enabled?"
+            f"no artifacts for {remote_job_id}; was the environment created with save enabled?"
         )

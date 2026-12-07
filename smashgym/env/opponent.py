@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional
 
-from smashgym.env.agent import MeleeAgent, load_agent_module
+from smashgym.policy.base import MeleeAgent, load_agent_module
 
 
 class IdleAgent(MeleeAgent):
@@ -45,11 +45,13 @@ class Opponent:
             return cls(agent, False, 0, agent.character)
         if spec == "idle":
             return cls(IdleAgent(character), False, 0, character)
+        if spec == "external":
+            return cls(None, False, 0, character)
         if spec.startswith("cpu"):
             level = int(spec[3:] or 9)
             if not 1 <= level <= 9:
                 raise ValueError(f"cpu level must be 1-9, got {level}")
             return cls(None, True, level, character)
         raise ValueError(
-            f"unknown opponent {spec!r}; expected cpu<1-9>, idle, or agent:<code>"
+            f"unknown opponent {spec!r}; expected cpu<1-9>, idle, external, or agent:<code>"
         )

@@ -11,7 +11,7 @@ pytest.importorskip("melee", reason="the controller wraps libmelee")
 
 import melee  # noqa: E402
 
-from smashgym.env.agent import (  # noqa: E402
+from smashgym.policy.base import (  # noqa: E402
     BUTTONS,
     C_STICK,
     MAIN_STICK,

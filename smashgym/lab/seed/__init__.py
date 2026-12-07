@@ -1,1 +1,0 @@
-"""Canonical SmashLab seed bot."""

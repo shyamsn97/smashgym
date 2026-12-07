@@ -15,21 +15,24 @@ Usage:
     python examples/viewer.py /path/to/replay.slp [output.mp4]
 """
 
+import os
 import sys
 from pathlib import Path
 
 
 def main():
-    # Configure paths - adjust these for your system
-    DOLPHIN_DIR = "/Users/shyam/Library/Application Support/Slippi Launcher/playback"
-    ISO_PATH = "/Users/shyam/roms/Super Smash Bros. Melee (USA) (En,Ja) (v1.02).iso"
+    DOLPHIN_DIR = os.path.expanduser(
+        os.environ.get("DOLPHIN_DIR", "~/Library/Application Support/Slippi Launcher/playback")
+    )
+    ISO_PATH = os.environ.get("ISO_PATH")
+    if not ISO_PATH:
+        raise SystemExit("set ISO_PATH to your Melee v1.02 ISO")
 
     args = sys.argv[1:]
 
     if not args:
-        slp_path = "/Users/shyam/Downloads/Game_20260130T025817.slp"
-    else:
-        slp_path = args[0]
+        raise SystemExit(__doc__)
+    slp_path = args[0]
 
     if len(args) > 1:
         output_path = args[1]

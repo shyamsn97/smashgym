@@ -25,8 +25,15 @@ from smashgym.env.artifacts import (
     find_replay,
     write_artifacts,
 )
-from smashgym.env.models import MatchResult, MeleeAction, MeleeObservation
-from smashgym.env.openenv import MeleeEnvironment
+from smashgym.env.bot_env import bot_config_from_env
+from smashgym.env.models import (
+    BotAction,
+    BotObservation,
+    MatchResult,
+    MeleeAction,
+    MeleeObservation,
+)
+from smashgym.env.openenv import BotEnvironment, MeleeEnvironment
 from smashgym.env.reward import config_from_env
 
 logger = logging.getLogger(__name__)
@@ -81,12 +88,12 @@ class MatchConfig(BaseModel):
 
 
 class RemoteFuture(BaseModel):
-    future_id: str
+    remote_job_id: str
     status: str
     result: MatchResult | None = None
 
 
-def _run_match_worker(future_id: str, config: dict) -> MatchResult:
+def _run_match_worker(remote_job_id: str, config: dict) -> MatchResult:
     """Process-pool entrypoint for a whole match."""
     try:
         import melee
@@ -108,7 +115,7 @@ def _run_match_worker(future_id: str, config: dict) -> MatchResult:
         if save and not replay_dir:
             replay_dir = str(ARTIFACT_ROOT)
         if save_replay and replay_dir:
-            replay_dir = os.path.join(replay_dir, future_id)
+            replay_dir = os.path.join(replay_dir, remote_job_id)
             os.makedirs(replay_dir, exist_ok=True)
 
         runner = DolphinRunner(
@@ -134,19 +141,20 @@ def _run_match_worker(future_id: str, config: dict) -> MatchResult:
             runner,
             agent1=config["agent1_code"],
             agent2=config.get("agent2_code"),
-            job_id=future_id,
+            job_id=remote_job_id,
             max_frames=config.get("num_frames", 1800),
         )
-        result.job_id = future_id
+        result.remote_job_id = remote_job_id
+        replay_path = None
         if save_replay and replay_dir and os.path.exists(replay_dir):
-            result.replay_path = find_replay(replay_dir)
+            replay_path = find_replay(replay_dir)
         if save and replay_dir:
-            write_artifacts(Path(replay_dir), result)
+            write_artifacts(Path(replay_dir), result, replay_path)
         return result
     except Exception as error:
-        logger.exception("[%s] match failed", future_id)
+        logger.exception("[%s] match failed", remote_job_id)
         return MatchResult(
-            job_id=future_id,
+            remote_job_id=remote_job_id,
             error=str(error),
             traceback=traceback.format_exc(),
         )
@@ -167,14 +175,18 @@ class SmashGymServer:
     def attach(self, app: FastAPI, health_path: str = "/health") -> FastAPI:
         protected = [Depends(require_match_token)]
         app.post("/submit", dependencies=protected)(self.submit)
-        app.get("/result/{future_id}", dependencies=protected)(self.get_result)
+        app.get("/result/{remote_job_id}", dependencies=protected)(self.get_result)
         app.post("/match", response_model=MatchResult, dependencies=protected)(
             self.run_match
         )
         app.get(health_path)(self.health)
-        app.get("/artifacts/{job_id}", dependencies=protected)(self.list_artifacts)
-        app.get("/artifacts/{job_id}/{name}", dependencies=protected)(self.get_artifact)
-        app.post("/render/{job_id}", dependencies=protected)(self.render)
+        app.get("/artifacts/{remote_job_id}", dependencies=protected)(
+            self.list_artifacts
+        )
+        app.get("/artifacts/{remote_job_id}/{name}", dependencies=protected)(
+            self.get_artifact
+        )
+        app.post("/render/{remote_job_id}", dependencies=protected)(self.render)
         return app
 
     async def _sync(self) -> None:
@@ -187,18 +199,18 @@ class SmashGymServer:
         except Exception:
             logger.warning("could not sync artifacts", exc_info=True)
 
-    def _on_match_done(self, future_id: str, future: asyncio.Future) -> None:
+    def _on_match_done(self, remote_job_id: str, future: asyncio.Future) -> None:
         try:
             result = future.result()
-            if result.saved:
+            if result.remote_job_id:
                 asyncio.ensure_future(self._sync())
-            self.futures[future_id].result = result
-            self.futures[future_id].status = (
+            self.futures[remote_job_id].result = result
+            self.futures[remote_job_id].status = (
                 "completed" if not result.error else "failed"
             )
         except Exception as error:
-            self.futures[future_id].status = "failed"
-            self.futures[future_id].result = MatchResult(
+            self.futures[remote_job_id].status = "failed"
+            self.futures[remote_job_id].result = MatchResult(
                 error=str(error), traceback=traceback.format_exc()
             )
 
@@ -207,39 +219,41 @@ class SmashGymServer:
         return config.model_dump() if hasattr(config, "model_dump") else config.dict()
 
     async def submit(self, config: MatchConfig) -> RemoteFuture:
-        future_id = uuid.uuid4().hex[:8]
-        self.futures[future_id] = RemoteFuture(future_id=future_id, status="running")
+        remote_job_id = uuid.uuid4().hex[:8]
+        self.futures[remote_job_id] = RemoteFuture(
+            remote_job_id=remote_job_id, status="running"
+        )
         loop = asyncio.get_event_loop()
         future = loop.run_in_executor(
-            self.executor, _run_match_worker, future_id, self._config_dict(config)
+            self.executor, _run_match_worker, remote_job_id, self._config_dict(config)
         )
-        future.add_done_callback(lambda done: self._on_match_done(future_id, done))
-        return self.futures[future_id]
+        future.add_done_callback(lambda done: self._on_match_done(remote_job_id, done))
+        return self.futures[remote_job_id]
 
-    async def get_result(self, future_id: str) -> RemoteFuture:
-        if future_id not in self.futures:
+    async def get_result(self, remote_job_id: str) -> RemoteFuture:
+        if remote_job_id not in self.futures:
             raise HTTPException(status_code=404, detail="Future not found")
-        future = self.futures[future_id]
+        future = self.futures[remote_job_id]
         if future.status in ("completed", "failed"):
-            del self.futures[future_id]
+            del self.futures[remote_job_id]
         return future
 
     async def run_match(self, config: MatchConfig) -> MatchResult:
-        future_id = uuid.uuid4().hex[:8]
+        remote_job_id = uuid.uuid4().hex[:8]
         result = await asyncio.get_event_loop().run_in_executor(
-            self.executor, _run_match_worker, future_id, self._config_dict(config)
+            self.executor, _run_match_worker, remote_job_id, self._config_dict(config)
         )
-        if result.saved:
+        if result.remote_job_id:
             await self._sync()
         return result
 
-    async def list_artifacts(self, job_id: str) -> dict:
+    async def list_artifacts(self, remote_job_id: str) -> dict:
         await self._sync()
-        directory = artifact_dir(job_id, self.artifact_root)
+        directory = artifact_dir(remote_job_id, self.artifact_root)
         if not directory.is_dir():
             raise HTTPException(status_code=404, detail="no saved artifacts")
         return {
-            "job_id": job_id,
+            "remote_job_id": remote_job_id,
             "files": [
                 {"name": path.name, "bytes": path.stat().st_size}
                 for path in sorted(directory.iterdir())
@@ -247,20 +261,20 @@ class SmashGymServer:
             ],
         }
 
-    async def get_artifact(self, job_id: str, name: str) -> FileResponse:
+    async def get_artifact(self, remote_job_id: str, name: str) -> FileResponse:
         await self._sync()
-        path = artifact_path(artifact_dir(job_id, self.artifact_root), name)
+        path = artifact_path(artifact_dir(remote_job_id, self.artifact_root), name)
         if not path.is_file():
             raise HTTPException(status_code=404, detail=f"{name} not found")
-        return FileResponse(path, filename=f"{job_id}-{name}")
+        return FileResponse(path, filename=f"{remote_job_id}-{name}")
 
-    async def render(self, job_id: str, force: bool = False) -> dict:
+    async def render(self, remote_job_id: str, force: bool = False) -> dict:
         if self.renderer is None:
             raise HTTPException(
                 status_code=501, detail="no renderer configured on this deployment"
             )
         await self._sync()
-        directory = artifact_dir(job_id, self.artifact_root)
+        directory = artifact_dir(remote_job_id, self.artifact_root)
         replay = directory / REPLAY_NAME
         if not replay.is_file():
             raise HTTPException(
@@ -270,7 +284,7 @@ class SmashGymServer:
         video = directory / VIDEO_NAME
         if video.is_file() and not force:
             return {
-                "job_id": job_id,
+                "remote_job_id": remote_job_id,
                 "video": VIDEO_NAME,
                 "bytes": video.stat().st_size,
                 "cached": True,
@@ -283,7 +297,7 @@ class SmashGymServer:
         if not video.is_file():
             raise HTTPException(status_code=500, detail="renderer produced no video")
         return {
-            "job_id": job_id,
+            "remote_job_id": remote_job_id,
             "video": VIDEO_NAME,
             "bytes": video.stat().st_size,
             "cached": False,
@@ -326,10 +340,32 @@ matches = SmashGymServer(max_workers=MATCH_WORKERS)
 matches.attach(app, health_path="/matches/health")
 
 
+class SmashBot(BotEnvironment):
+    """Deployed bot-as-action environment configured from environment variables."""
+
+    def __init__(self):
+        super().__init__(**bot_config_from_env())
+
+
+bot_app = create_app(
+    SmashBot,
+    BotAction,
+    BotObservation,
+    env_name="smashgym-bots",
+    max_concurrent_envs=MAX_SESSIONS,
+)
+
+
 def main(host: str = "0.0.0.0", port: int = 8000) -> None:
     import uvicorn
 
     uvicorn.run(app, host=host, port=port)
+
+
+def bot_main(host: str = "0.0.0.0", port: int = 8000) -> None:
+    import uvicorn
+
+    uvicorn.run(bot_app, host=host, port=port)
 
 
 if __name__ == "__main__":

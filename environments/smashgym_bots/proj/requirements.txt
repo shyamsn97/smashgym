@@ -1,0 +1,2 @@
+# SmashGym is installed from the repository in the Dockerfile (`pip install .[server]`).
+# This file exists so OpenEnv / vf-build templates have a requirements hook.

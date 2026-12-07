@@ -8,11 +8,13 @@ Run on Modal (no deploy — this is the usual path):
 Hit a deployed OpenEnv server from your laptop:
 
     modal deploy scripts/deploy_modal.py
+    export SMASHGYM_URL=https://<workspace>--smashgym-server.modal.run
     python examples/rollout.py --n 8
     python examples/rollout.py --local --n 4
 """
 
 import argparse
+import os
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,7 +23,6 @@ from pathlib import Path
 from smashgym.env.client import MeleeEnv
 from smashgym.env.models import MeleeAction
 
-MODAL_URL = "https://jesterlabs--smashgym-server.modal.run"
 HOLD_FRAMES = 4
 
 
@@ -52,7 +53,7 @@ def play(url: str, seed: int, max_steps: int, save: bool, out: str) -> dict:
         job_id = None
         if save:
             state = env.state()
-            job_id = state.job_id
+            job_id = state.remote_job_id
             if job_id:
                 env.save_episode(job_id, Path(out) / job_id)
         return {
@@ -88,7 +89,8 @@ def summarize(results: list[dict]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default=MODAL_URL)
+    parser.add_argument("--url", default=os.getenv("SMASHGYM_URL"),
+                        help="server URL (default: $SMASHGYM_URL)")
     parser.add_argument("--local", action="store_true", help="use localhost:8000")
     parser.add_argument("--n", type=int, default=16, help="number of episodes")
     parser.add_argument(
@@ -103,6 +105,8 @@ def main() -> None:
     args = parser.parse_args()
 
     url = "http://localhost:8000" if args.local else args.url
+    if not url:
+        parser.error("set SMASHGYM_URL, or pass --url or --local")
     print(f"Rolling out {args.n} OpenEnv episodes on {url}")
     print(f"  concurrency={args.concurrency}  max_steps={args.steps}")
 

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smashgym-bots"
+version = "0.1.0"
+description = "SmashGym bot-as-action self-play environment for Prime / Verifiers"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "verifiers",
+    "smashgym",
+]
+
+[project.entry-points."verifiers.envs"]
+smashgym-bots = "smashgym_bots:load_environment"

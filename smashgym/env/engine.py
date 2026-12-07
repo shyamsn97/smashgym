@@ -1,6 +1,7 @@
 """Complete match engine: emulator lifecycle, tracking, limits, and results."""
 
 import math
+import os
 import signal
 import time
 import traceback
@@ -12,7 +13,7 @@ from typing import Any, Optional, Union
 try:
     import melee
 
-    from smashgym.env.agent import Controller, MeleeAgent, load_agent_module
+    from smashgym.policy.base import Controller, MeleeAgent, load_agent_module
     from smashgym.env.dolphin import AI, CPU, Dolphin
 except ImportError:
     # Tracking and watchdogs remain testable in client-only installations.
@@ -22,13 +23,19 @@ except ImportError:
 
     def load_agent_module(*args, **kwargs):
         raise RuntimeError("running matches requires the smashgym[server] extra")
+
+
 from smashgym.env.models import (
     ActionStat,
     EventType,
     InputStat,
     MatchEvent,
     MatchResult,
+    MeleeAction,
     PlayerState,
+    PolicyEvent,
+    PrimitiveStat,
+    RuntimeManifest,
 )
 
 PLAYERS = (1, 2)
@@ -359,9 +366,7 @@ class MatchTracker:
             )
         self._combo[attacker] = self._no_combo()
 
-    def _score_stocks(
-        self, states: dict[int, PlayerState], delta: FrameDelta
-    ) -> None:
+    def _score_stocks(self, states: dict[int, PlayerState], delta: FrameDelta) -> None:
         for victim in PLAYERS:
             state = states[victim]
             if state.stock >= self._stocks[victim]:
@@ -481,7 +486,9 @@ class DolphinRunner:
         max_slow_frame_pct: float = 5.0,
         max_match_seconds: float = 300.0,
         cpu_level: int = 9,
+        render: bool = False,
     ):
+        self.render = render
         self.dolphin_path = dolphin_path
         self.iso_path = iso_path
         if melee is None:
@@ -521,19 +528,39 @@ class DolphinRunner:
             1: CPU(char1, level=self.cpu_level) if cpu_p1 else AI(char1),
             2: CPU(char2, level=self.cpu_level) if cpu_p2 else AI(char2),
         }
-        self.console = Dolphin(
-            path=self.dolphin_path,
-            iso=self.iso_path,
-            players=players,
-            stage=self.stage,
-            headless=self.use_headless,
-            blocking_input=True,
-            save_replays=self.save_replay,
-            replay_dir=self.replay_dir,
-            emulation_speed=self.emulation_speed,
-            enable_ffw=self.enable_ffw,
-            env_vars={"MallocNanoZone": "0", "DOLPHIN_JIT_REPORT_OFF": "1"},
+        # Rendering draws real frames into a window on $DISPLAY, which needs a
+        # windowed (non-headless) Dolphin with a real video backend.
+        display = {"gfx_backend": "OGL", "disable_audio": True} if self.render else {}
+        path = (
+            os.getenv("SMASHGYM_RENDER_DOLPHIN_PATH", "/opt/slippi/render/netplay")
+            if self.render
+            else self.dolphin_path
         )
+        # Slippi builds ignore `env_vars`, and the render build ships its own
+        # libraries, so its library path is set only while it launches.
+        library_path = os.environ.get("LD_LIBRARY_PATH")
+        if self.render:
+            os.environ["LD_LIBRARY_PATH"] = os.path.join(path, "lib")
+        try:
+            self.console = Dolphin(
+                path=path,
+                iso=self.iso_path,
+                players=players,
+                stage=self.stage,
+                headless=self.use_headless and not self.render,
+                blocking_input=True,
+                save_replays=self.save_replay,
+                replay_dir=self.replay_dir,
+                emulation_speed=self.emulation_speed,
+                enable_ffw=self.enable_ffw and not self.render,
+                env_vars={"MallocNanoZone": "0", "DOLPHIN_JIT_REPORT_OFF": "1"},
+                **display,
+            )
+        finally:
+            if library_path is None:
+                os.environ.pop("LD_LIBRARY_PATH", None)
+            else:
+                os.environ["LD_LIBRARY_PATH"] = library_path
         gamestate = self.console.step()
         states = {
             player: PlayerState.from_gamestate(gamestate, player) for player in PLAYERS
@@ -665,8 +692,13 @@ class Episode:
         if self.done:
             return Frame(self.states, True, self.frames, self.winner)
         states, done, winner = self.runner.step()
+        delta = FrameDelta()
         if states is not None:
             self.states = states
+            attacks = {
+                player: ctrl.last_attack for player, ctrl in self.controllers.items()
+            }
+            delta = self.tracker.observe(states, attacks)
         if done or states is None:
             self.done = True
             self.winner = winner or (
@@ -674,9 +706,7 @@ class Episode:
                 if self.states
                 else 0
             )
-            return Frame(self.states, True, self.frames, self.winner)
-        attacks = {player: ctrl.last_attack for player, ctrl in self.controllers.items()}
-        delta = self.tracker.observe(states, attacks)
+            return Frame(self.states, True, self.frames, self.winner, delta)
         return Frame(states, False, self.tracker.frames, delta=delta)
 
     def result(
@@ -684,15 +714,13 @@ class Episode:
         slow_frames: dict[int, int] | None = None,
         act_errors: dict[int, int] | None = None,
     ) -> MatchResult:
-        result = MatchResult(job_id=self.job_id)
+        result = MatchResult()
         result.winner = self.winner or None
         result.p1.name, result.p2.name = self.names.get(1, ""), self.names.get(2, "")
         result.p1.character = self.characters.get(1, "")
         result.p2.character = self.characters.get(2, "")
         if self.tracker:
-            self.tracker.fill(
-                result, self.states, slow_frames or {}, act_errors or {}
-            )
+            self.tracker.fill(result, self.states, slow_frames or {}, act_errors or {})
         return result
 
     def close(self) -> None:
@@ -728,8 +756,34 @@ def play_match(
     watchdog = Watchdog(runner.max_match_seconds)
     slow_frames = {1: 0, 2: 0}
     act_errors = {1: 0, 2: 0}
+    semantic_runtimes = {}
+
+    def completed_result() -> MatchResult:
+        result = episode.result(slow_frames, act_errors)
+        if semantic_runtimes:
+            from smashgym.policy import BOTKIT_API, BOTKIT_VERSION, botkit_digest
+
+            result.runtime_manifest = RuntimeManifest(
+                agent_api=BOTKIT_API,
+                botkit_version=BOTKIT_VERSION,
+                botkit_digest=botkit_digest(),
+                libmelee_version=str(getattr(melee, "__version__", "0.43.0")),
+            )
+        for player, runtime in semantic_runtimes.items():
+            stats = result.p1 if player == 1 else result.p2
+            stats.primitive_errors = act_errors[player]
+            stats.primitive_stats = [
+                PrimitiveStat(**item) for item in runtime.primitive_stats()
+            ]
+            result.policy_events.extend(
+                PolicyEvent(**event) for event in runtime.policy_events
+            )
+        result.policy_events.sort(key=lambda event: (event.frame, event.player))
+        return result
 
     try:
+        from smashgym.policy.bot import MeleeAgentV2, SemanticAgentRuntime
+
         if isinstance(agent1, str):
             agent1 = load_agent_module(agent1, f"agent1_{job_id}")()
         if isinstance(agent2, str):
@@ -748,6 +802,26 @@ def play_match(
                 cpu_p1=cpu_p1,
                 cpu_p2=cpu_p2,
             )
+            stage_name = getattr(runner.stage, "name", str(runner.stage))
+            semantic_players = {
+                player: agent
+                for player, agent in ((1, agent1), (2, agent2))
+                if isinstance(agent, MeleeAgentV2)
+            }
+            frame_data = melee.FrameData() if semantic_players else None
+            raw_characters = {
+                1: agent1.character if agent1 else "FOX",
+                2: agent2.character if agent2 else "FALCO",
+            }
+            for player, agent in semantic_players.items():
+                semantic_runtimes[player] = SemanticAgentRuntime(
+                    agent,
+                    player=player,
+                    opponent_character=raw_characters[OTHER[player]],
+                    stage=stage_name,
+                    frame_data=frame_data,
+                    melee_module=melee,
+                )
         except Exception as error:
             return MatchResult(
                 job_id=job_id,
@@ -760,26 +834,46 @@ def play_match(
             frame = episode.advance()
             if frame.done:
                 break
+            for player, runtime in semantic_runtimes.items():
+                runtime.observe_outcome(
+                    frame.delta.dealt(player),
+                    frame.delta.taken(player),
+                    frame.delta.stocks_lost[OTHER[player]] > 0,
+                )
             for player, agent in ((1, agent1), (2, agent2)):
                 if agent is None:
                     continue
                 controller = episode.controllers[player]
                 started = time.perf_counter()
                 try:
-                    agent.act(
-                        frame.states[player], frame.states[OTHER[player]], controller
-                    )
+                    runtime = semantic_runtimes.get(player)
+                    if runtime is not None:
+                        runtime.step(
+                            frame.number,
+                            frame.states[player],
+                            frame.states[OTHER[player]],
+                            controller,
+                        )
+                    else:
+                        agent.act(
+                            frame.states[player],
+                            frame.states[OTHER[player]],
+                            controller,
+                        )
                 except MatchTimeout:
                     raise
                 except Exception:
                     act_errors[player] += 1
+                    if player in semantic_runtimes:
+                        controller.apply(MeleeAction())
+                        controller.last_attack = None
                 if time.perf_counter() - started > runner.frame_budget_s:
                     slow_frames[player] += 1
                 controller.flush()
             _enforce_frame_budget(runner, frame.number, slow_frames)
-        return episode.result(slow_frames, act_errors)
+        return completed_result()
     except MatchTimeout as error:
-        result = episode.result(slow_frames, act_errors)
+        result = completed_result()
         result.error = str(error)
         result.traceback = traceback.format_exc()
         return result

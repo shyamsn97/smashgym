@@ -1,0 +1,15 @@
+# In-repo training is on Modal: modal run scripts/deploy_modal.py::train
+# This file is the Prime-rl overlay if you train outside Modal.
+
+model = "Qwen/Qwen3-4B-Instruct-2507"
+max_steps = 100
+batch_size = 8
+rollouts_per_example = 4
+
+[[env]]
+id = "smashgym-bots"
+args = { games = 2, max_turns = 1 }
+
+# The env image needs a Melee ISO and a shared pool volume.
+# ISO via secret/mount at /data/melee.iso
+# pool via volume at /data/matches

@@ -1,15 +1,13 @@
-"""Replay, events, and result files for a finished episode."""
+"""Canonical files for a finished remote match."""
 
 import glob
-import json
 import os
 from pathlib import Path
 
-from smashgym.env.models import MatchResult, dump_json, dump_obj
+from smashgym.env.models import MatchResult, dump_json
 
 REPLAY_NAME = "replay.slp"
-EVENTS_NAME = "events.json"
-RESULT_NAME = "result.json"
+MATCH_NAME = "match.json"
 VIDEO_NAME = "video.mp4"
 ARTIFACT_ROOT = Path(os.getenv("ARTIFACT_DIR", "/data/matches"))
 
@@ -22,17 +20,17 @@ def find_replay(directory: str | Path) -> str | None:
     return max(replays, key=os.path.getmtime)
 
 
-def write_artifacts(directory: Path, result: MatchResult) -> None:
-    """Save one match's replay, events, and result under fixed names."""
+def write_artifacts(
+    directory: Path,
+    result: MatchResult,
+    replay_path: str | Path | None = None,
+) -> None:
+    """Save one match and its optional replay under fixed names."""
     directory.mkdir(parents=True, exist_ok=True)
-    if result.replay_path:
-        source = Path(result.replay_path)
+    if replay_path:
+        source = Path(replay_path)
         target = directory / REPLAY_NAME
         if source.exists() and source != target:
             source.replace(target)
-            result.replay_path = str(target)
-    result.saved = True
-    (directory / EVENTS_NAME).write_text(
-        json.dumps([dump_obj(event) for event in result.events], indent=2)
-    )
-    (directory / RESULT_NAME).write_text(dump_json(result))
+    result.replay_available = (directory / REPLAY_NAME).is_file()
+    (directory / MATCH_NAME).write_text(dump_json(result))

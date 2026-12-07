@@ -16,10 +16,15 @@ pytest.importorskip("openenv", reason="the OpenEnv wrapper subclasses openenv")
 from helpers import make_state  # noqa: E402
 
 import smashgym.env.gym as env_module  # noqa: E402
-from smashgym.env import MeleeEnvironment, Opponent, coerce_action, shaped_reward  # noqa: E402
+from smashgym.env import (  # noqa: E402
+    MeleeEnvironment,
+    Opponent,
+    coerce_action,
+    shaped_reward,
+)
 from smashgym.env.engine import FrameDelta  # noqa: E402
-from smashgym.env.opponent import IdleAgent  # noqa: E402
 from smashgym.env.models import MeleeAction, MeleeObservation  # noqa: E402
+from smashgym.env.opponent import IdleAgent  # noqa: E402
 
 
 class FakeController:
@@ -48,7 +53,9 @@ class FakeRunner:
         self.closed = 0
         self.controllers = {}
 
-    def reset(self, character1, character2, cpu_opponent=False, cpu_p1=False, cpu_p2=False):
+    def reset(
+        self, character1, character2, cpu_opponent=False, cpu_p1=False, cpu_p2=False
+    ):
         self.characters = (character1, character2)
         if cpu_opponent:
             cpu_p2 = True
@@ -242,15 +249,13 @@ def test_reset_starts_a_clean_episode(monkeypatch):
 def test_closing_an_unfinished_episode_still_saves_it(tmp_path, monkeypatch):
     """A rollout usually stops on the caller's step budget, not on a lost stock.
     Those used to leave a replay on disk with no stats to read it against."""
-    env, runner = build(
-        monkeypatch, quiet(30), save=True, artifact_root=tmp_path
-    )
+    env, runner = build(monkeypatch, quiet(30), save=True, artifact_root=tmp_path)
     env.reset(episode_id="partial")
     env.step(act(hold=3))
     env.close()
 
     saved = {p.name for p in (tmp_path / "partial").iterdir()}
-    assert {"events.json", "result.json"} <= saved
+    assert saved == {"match.json"}
     assert runner.closed == 1
     assert env.result() is not None
 
@@ -313,7 +318,7 @@ def test_bad_opponent_specs_are_rejected(spec):
 
 def test_an_agent_opponent_brings_its_own_character():
     code = """
-from smashgym.env.agent import MeleeAgent
+from smashgym.policy import MeleeAgent
 
 class Camper(MeleeAgent):
     @property

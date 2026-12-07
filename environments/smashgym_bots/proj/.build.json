@@ -1,0 +1,6 @@
+{
+  "image": "smashgym-bots:latest",
+  "port": 8000,
+  "start_command": "sh -c 'Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 & exec smashgym-bot-server'",
+  "contract": "gym"
+}

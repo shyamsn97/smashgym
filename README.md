@@ -34,7 +34,12 @@ python examples/rollout.py --local --n 8
 
 ### Policy loop
 
-`SmashEnv` is a Gymnasium env. One action is a controller input held for a few frames (frameskip), because a 60 Hz lockstep does not survive a network round trip. OpenEnv is only the remote wrapper around that.
+SmashGym has two Gymnasium envs:
+
+- **`SmashEnv`** — one action is a controller input held for a few frames (frameskip).
+- **`SmashBotEnv`** (`smashgym/Bot-v0`) — one action is a Python `MeleeAgent`; one step is a port-balanced self-play match against a live opponent pool.
+
+OpenEnv is the remote wrapper around either env.
 
 ```python
 from smashgym import MeleeAction, SmashEnv
@@ -44,6 +49,20 @@ obs, info = env.reset(seed=0)
 obs, reward, terminated, truncated, info = env.step(
     MeleeAction(main_x=1.0, buttons=["A"], hold_frames=4)
 )
+```
+
+Bot-as-action self-play (no stick-level RL):
+
+```python
+from smashgym import SmashBotEnv
+
+env = SmashBotEnv()  # or gym.make("smashgym/Bot-v0")
+obs, info = env.reset(seed=0)
+obs, reward, terminated, truncated, info = env.step(open("bot.py").read())
+```
+
+```bash
+python examples/bot_selfplay.py
 ```
 
 Remote, over a WebSocket:
@@ -59,7 +78,41 @@ with MeleeEnv(base_url="http://localhost:8000") as env:
     result, total = env.rollout(policy, seed=0)
 ```
 
-The opponent lives inside the environment (`cpu9` by default). Gym and OpenEnv both treat this as a single-agent env.
+The opponent lives inside the environment (`cpu9` by default for `SmashEnv`; a sampled pool bot for `SmashBotEnv`). Gym and OpenEnv both treat this as a single-agent env.
+
+### Bot self-play (Docker + Prime)
+
+The SmashBotEnv image is the existing Slippi stack with a bot-match OpenEnv contract. The ISO is a runtime mount; the opponent pool is a volume:
+
+```bash
+docker build -f environments/smashgym_bots/proj/Dockerfile -t smashgym-bots .
+docker run -p 8000:8000 \
+  -v "$ISO_PATH":/data/melee.iso \
+  -v smashgym-pool:/data/matches \
+  smashgym-bots
+```
+
+```bash
+python -m pip install -e '.[prime]'
+prime eval run smashgym-bots -m <model> -n 4
+uv run prime-rl configs/prime-rl/smashgym.toml
+```
+
+See [environments/smashgym_bots/README.md](environments/smashgym_bots/README.md).
+
+### Bot self-play training on Modal
+
+Matches stay on the Dolphin CPU image. The policy update runs on a GPU function. One GRPO group shares an opponent sampled from the live pool on `smashgym-data`; scored bots are admitted back onto that volume.
+
+```bash
+# ISO already on the volume:
+#   modal volume put smashgym-data /path/to/melee.iso melee.iso
+
+modal run scripts/deploy_modal.py::train --steps 10 --group-size 4
+# or: make train STEPS=10
+```
+
+Checkpoints land in `smashgym-data` under `train/<run-id>/`. `modal deploy` also exposes `bot_server`, the SmashBotEnv OpenEnv app, if you want Prime to score against the same pool.
 
 ## Parallel rollouts (Modal)
 
@@ -67,8 +120,94 @@ Each `MeleeEnv` is one WebSocket session. Open as many as `SMASHGYM_MAX_SESSIONS
 
 ```bash
 modal deploy scripts/deploy_modal.py
+export SMASHGYM_URL=https://<workspace>--smashgym-server.modal.run
 python examples/rollout.py --n 16
 python examples/rollout.py --n 8 --save --out episodes
+```
+
+## Wrappers
+
+SmashGym is organized into four modular packages:
+
+- `smashgym.env` — `SmashEnv`, `SmashBotEnv`, and the OpenEnv WebSocket/HTTP server & client
+- `smashgym.wrappers` — composable Gym wrappers for actions, frame history, observations, recording, and 2-player self-play
+- `smashgym.policy` — agent & bot classes (`MeleeAgent`, `MeleeAgentV2`, `MoveSet`, `BotFrame`, `SeedAgent`)
+- `smashgym.rl` — RL training utilities (`bot_grpo`, `prime`)
+
+Standard Gymnasium `reset`/`step` is the policy interface — any neural network, RL trainer,
+decision model, or SGLang endpoint plugs straight into `make_env` (or individual wrappers):
+
+```python
+from smashgym.wrappers import RemoteSmashEnv, make_env
+
+# Vision / decision model (JPEG frames + text table + named controller dict):
+env = make_env(
+    RemoteSmashEnv(url),                # or SmashEnv() on a Dolphin box
+    observe=("full", "text"),
+    actions="controller",               # {"stick", "c_stick", "button"}
+    hold=6,
+    frames=4,
+    record_dir="recordings/",           # JSONL + step frames per episode
+)
+obs, info = env.reset(options={"opponent": "cpu9", "render": True})
+obs, reward, terminated, truncated, info = env.step(
+    {"stick": "right", "c_stick": "neutral", "button": "A"}
+)
+
+# Neural network / RL (RGB tensor + normalized float32 vector + MultiDiscrete([9, 5, 6])):
+rl_env = make_env(
+    RemoteSmashEnv(url),
+    observe=("simple_rgb", "vector"),
+    actions="multidiscrete",
+    hold=6,
+    frames=4,
+)
+obs, info = rl_env.reset(options={"opponent": "cpu9"})
+# obs["pixels"]: uint8 (4, 224, 384, 3), obs["vector"]: float32 (4, 35)
+obs, reward, terminated, truncated, info = rl_env.step(rl_env.action_space.sample())
+```
+
+| Mode | `obs` key | Format | Notes |
+|---|---|---|---|
+| `simple` | `images` | `list[bytes]` (JPEG) | Drawn stage + fighters diagram; no emulator rendering |
+| `simple_rgb` | `pixels` | `uint8 (T, 224, 384, 3)` | Fixed-shape RGB tensor for CNN / ViT policies |
+| `full` | `images` | `list[bytes]` (JPEG) | Real Dolphin screens (224 px wide); reset with `render=True` |
+| `full_rgb` | `pixels` | `uint8 (T, H, W, 3)` | Fixed-shape real RGB tensor; reset with `render=True` |
+| `text` | `text` | `str` | Table of positions, speeds, actions, damage, hitstun, jumps, stocks |
+| `vector` | `vector` | `float32 (T, 35)` | Normalized state + relative features (`flatten_vector=True` -> `(T*35,)`) |
+
+Modes combine freely (e.g. `full+text`, `simple_rgb+vector`), except mixing `simple*` and `full*`.
+`RecordEpisode` streams one JSONL row per step (action, both players, `think_ms`, `env_ms`, reward)
+and saves the newest frame of each step. `MultiDiscreteActions.encode` / `decode` convert between
+recorded controller dicts and integer triples for behavioral cloning.
+
+### DecisionGym (`d1`, VLMs, and GRPO/RLOO)
+
+`as_decision_env` wraps any `SmashEnv` / `RemoteSmashEnv` in
+[`decisiongym.DecisionWrapper`](https://github.com/shyamsn97/jevgym) with tiled multi-frame RGB
+observations, discrete controller actions, and auto-generated instructions from `describe_env`:
+
+```python
+from decisiongym import TransformersDecisionPolicy
+from smashgym.wrappers import RemoteSmashEnv, as_decision_env
+
+env = as_decision_env(RemoteSmashEnv(url), observe=("full",), hold=6, frames=4)
+policy = TransformersDecisionPolicy("LiquidAI/d1-2B")
+_, info = env.reset(options={"opponent": "cpu9", "render": True})
+action = policy.act([info["decision"]]).actions[0]
+obs, reward, terminated, truncated, info = env.step(action)
+```
+
+Runnable examples live in `examples/`:
+
+```bash
+pip install -e '.[decision]'
+
+# Local / GPU via Transformers (`LiquidAI/d1-2B`, `Qwen3-VL`, or `--policy-url` for /v1/systemone):
+python examples/play_d1.py --model LiquidAI/d1-2B --mode full --opponent cpu9
+
+# Or on a Modal H100:
+modal run examples/play_d1_modal.py --mode full --opponent cpu9
 ```
 
 ## OpenEnv endpoints
@@ -136,25 +275,26 @@ python -m uvicorn smashgym.env.api:app --host 0.0.0.0 --port 8000
 ## Saving Episodes
 
 Start the environment with `SMASHGYM_SAVE=1` (the Modal deploy already does).
-After an episode, `env.state().job_id` is the artifact key.
+After an episode, `env.state().remote_job_id` is the artifact key.
 
 ```python
 from smashgym import MeleeEnv
 
 with MeleeEnv(base_url="https://you--smashgym-server.modal.run") as env:
     result, total = env.rollout(policy, seed=0)
-    env.save_episode(env.state().job_id, f"episodes/{env.state().job_id}", video=True)
+    remote_job_id = env.state().remote_job_id
+    env.save_episode(remote_job_id, f"episodes/{remote_job_id}", video=True)
 ```
 
-That writes `replay.slp`, `events.json`, `result.json` and, with `video=True`,
-`video.mp4`. See `examples/openenv_episode.py`.
+That writes one `match.json`, optional `replay.slp`, and, with `video=True`,
+optional `video.mp4`. See `examples/openenv_episode.py`.
 
 Without save enabled the server has nothing to hand back.
 
 ## Rendering Replays to MP4
 
 Rendering happens on Modal, next to the replays and the ISO, so only the finished
-mp4 crosses the network. `POST /render/{job_id}` covers a single saved match and
+mp4 crosses the network. `POST /render/{remote_job_id}` covers a single saved match and
 keeps the result, so asking twice is cheap. For replays already on the volume, the
 batch script gives each one its own container, so many take about as long as one.
 
@@ -176,51 +316,6 @@ which here means Xvfb and Mesa rasterizing on the CPU. `--scale 1` renders at
 Melee's native 640x528 and runs at roughly realtime; each step up multiplies the
 pixel count and the wall time. Because the two live in different images, the server
 delegates `/render` to the render container rather than doing it inline.
-
-## SmashLab v0
-
-SmashLab runs an autonomous coding researcher against the whole-match API. The
-initial generic agent talks to any OpenAI-chat-compatible endpoint and performs
-work through persistent Python `repl` blocks. MAP-Elites remains a separate
-experiment under `smashgym.map_elites`.
-
-```bash
-python -m pip install -e '.[lab]'
-
-export SMASHGYM_URL="https://your-smashgym-server.modal.run"
-export SMASHGYM_MATCH_TOKEN="choose-a-secret"
-export OPENAI_API_KEY="..."
-
-# Pass the same token while deploying to protect match and artifact routes.
-SMASHGYM_MATCH_TOKEN="$SMASHGYM_MATCH_TOKEN" modal deploy scripts/deploy_modal.py
-
-smashlab run --run-id model-a --model your-model
-smashlab status model-a
-smashlab final-eval model-a --games 20
-```
-
-Run a second model with another run ID, then compare only the frozen
-submissions:
-
-```bash
-smashlab run --run-id model-b --model another-model
-smashlab compare model-a model-b --games 20
-```
-
-Each run is stored under `runs/<run-id>/`. `state.json` is atomically replaced,
-`events.jsonl` and `transcript.jsonl` preserve the trajectory, `versions/`
-contains content-addressed evaluated sources, and `final_submission.py` is the
-immutable submitted bot. Research budget state is owned by the harness, not by
-the agent workspace.
-
-Coding agents with native MCP support can launch `smashlab-mcp` over stdio with
-`SMASHLAB_RUN_ROOT`, `SMASHGYM_URL`, and the optional
-`SMASHGYM_MATCH_TOKEN` in the server environment.
-
-Use `smashlab smoke --fake` for a no-emulator wiring check, or
-`smashlab smoke --smashgym-url "$SMASHGYM_URL"` for the opt-in real Modal
-vertical slice. See [SMASHLAB.md](SMASHLAB.md) for the architecture and
-benchmark boundary.
 
 ## Notes
 

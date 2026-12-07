@@ -5,10 +5,19 @@ from typing import Callable, Optional
 
 from openenv.core.env_server.interfaces import Environment
 
+from smashgym.env.bot_env import MatchFn, SmashBotEnv
 from smashgym.env.engine import FrameDelta
 from smashgym.env.gym import SmashEnv
 from smashgym.env.reward import shaped_reward
-from smashgym.env.models import MatchResult, MeleeAction, MeleeObservation, MeleeState
+from smashgym.env.models import (
+    BotAction,
+    BotObservation,
+    BotState,
+    MatchResult,
+    MeleeAction,
+    MeleeObservation,
+    MeleeState,
+)
 
 
 class MeleeEnvironment(Environment):
@@ -104,4 +113,89 @@ class MeleeEnvironment(Environment):
             me=obs["me"],
             opponent=obs["opponent"],
             winner=obs["winner"],
+            screen=obs.get("screen"),
+        )
+
+
+class BotEnvironment(Environment):
+    """OpenEnv adapter around `SmashBotEnv`.
+
+    One wire step is one bot versus a sampled self-play opponent. Training code
+    should use `SmashBotEnv` directly when it is colocated with Dolphin.
+    """
+
+    SUPPORTS_CONCURRENT_SESSIONS = True
+    REQUIRES_SINGLE_THREAD_EXECUTOR = True
+
+    def __init__(
+        self,
+        games: int = 2,
+        stage: str = "FINAL_DESTINATION",
+        stocks: int = 4,
+        max_frames: int = 1800,
+        pool_path: str | Path | None = None,
+        seed_source: str | None = None,
+        backend: MatchFn | None = None,
+        dolphin_path: str | None = None,
+        iso_path: str | None = None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.env = SmashBotEnv(
+            games=games,
+            stage=stage,
+            stocks=stocks,
+            max_frames=max_frames,
+            pool_path=pool_path,
+            seed_source=seed_source,
+            backend=backend,
+            dolphin_path=dolphin_path,
+            iso_path=iso_path,
+        )
+
+    def reset(
+        self,
+        seed: Optional[int] = None,
+        episode_id: Optional[str] = None,
+        **kwargs,
+    ) -> BotObservation:
+        options = dict(kwargs)
+        if episode_id is not None:
+            options["episode_id"] = episode_id
+        obs, info = self.env.reset(seed=seed, options=options or None)
+        return self._to_observation(obs, 0.0, False, info)
+
+    def step(
+        self, action: BotAction | str | dict, timeout_s: Optional[float] = None, **kwargs
+    ) -> BotObservation:
+        del timeout_s
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        return self._to_observation(obs, reward, terminated or truncated, info)
+
+    @property
+    def state(self) -> BotState:
+        return self.env.state
+
+    def close(self) -> None:
+        self.env.close()
+
+    def _to_observation(
+        self, obs: dict, reward: float, done: bool, info: dict
+    ) -> BotObservation:
+        return BotObservation(
+            done=done,
+            reward=reward,
+            metadata=dict(info),
+            opponent_digest=obs["opponent_digest"],
+            candidate_digest=str(obs.get("candidate_digest") or ""),
+            pool_size=int(obs["pool_size"]),
+            wins=int(obs["wins"]),
+            losses=int(obs["losses"]),
+            draws=int(obs["draws"]),
+            kills=int(obs["kills"]),
+            deaths=int(obs["deaths"]),
+            damage_dealt=float(obs["damage_dealt"]),
+            damage_taken=float(obs["damage_taken"]),
+            act_errors=int(obs["act_errors"]),
+            crashed=bool(obs["crashed"]),
         )

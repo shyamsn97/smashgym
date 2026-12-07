@@ -6,13 +6,14 @@ combo starts and ends.
 """
 
 import pytest
+from types import SimpleNamespace
 
 pytest.importorskip("melee", reason="PlayerState needs libmelee")
 
 from helpers import make_state as state  # noqa: E402
 
 from smashgym.env.models import EventType, MatchResult  # noqa: E402
-from smashgym.env.engine import SD_THRESHOLD_FRAMES, MatchTracker  # noqa: E402
+from smashgym.env.engine import Episode, SD_THRESHOLD_FRAMES, MatchTracker  # noqa: E402
 
 NAMES = {1: "Alice", 2: "Bob"}
 
@@ -45,9 +46,7 @@ def test_non_finite_readings_are_zeroed():
 
     raw = reading.model_dump_json()
     assert "null" not in raw and "NaN" not in raw
-    assert not any(
-        math.isnan(v) for v in PlayerState(**json.loads(raw)).ecb_top
-    )
+    assert not any(math.isnan(v) for v in PlayerState(**json.loads(raw)).ecb_top)
 
 
 def test_non_finite_readings_are_zeroed_for_numpy_scalars():
@@ -131,6 +130,37 @@ def test_dying_untouched_is_a_self_destruct():
     t.observe({1: state(), 2: state()})
     t.observe({1: state(), 2: state(stock=3)})
     assert EventType.SELF_DESTRUCT in kinds(t)
+
+
+def test_episode_observes_the_terminal_stock_loss_frame():
+    class TerminalRunner:
+        cpu_level = 9
+        starting_stocks = 1
+        stocks = 1
+
+        def reset(self, *args, **kwargs):
+            del args, kwargs
+            states = {1: state(stock=1), 2: state(stock=1)}
+            controllers = {
+                1: SimpleNamespace(last_attack=None),
+                2: SimpleNamespace(last_attack=None),
+            }
+            return states, controllers
+
+        def step(self):
+            return {1: state(stock=1), 2: state(stock=0)}, True, 1
+
+        def determine_winner(self, first, second):
+            del first, second
+            return 1
+
+    episode = Episode(TerminalRunner())
+    episode.start("FOX", "FOX", NAMES)
+    terminal = episode.advance()
+
+    assert terminal.done is True
+    assert terminal.delta.stocks_lost[2] == 1
+    assert EventType.SELF_DESTRUCT in kinds(episode.tracker)
 
 
 def test_a_new_stock_does_not_count_as_healing_or_damage():

@@ -12,7 +12,7 @@ from pathlib import Path
 from smashgym.env.client import MatchConfig, SmashGymClient
 
 AGENT = '''
-from smashgym.env.agent import MeleeAgent
+from smashgym.policy import MeleeAgent
 from smashgym.env.models import DIRECTION, Button
 
 
@@ -58,7 +58,7 @@ def main() -> None:
         raise SystemExit(f"match failed: {result.error}\n{result.traceback or ''}")
     print(result)
 
-    out = Path(args.out) / (result.job_id or "match")
+    out = Path(args.out) / (result.remote_job_id or "match")
     if args.video:
         print("\nrendering video (this draws every frame, so it takes a while)...")
     directory = client.save_match_sync(result, out, video=args.video)

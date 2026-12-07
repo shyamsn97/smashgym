@@ -5,22 +5,21 @@ The main interface is OpenEnv: see `examples/openenv_episode.py` and
 `examples/rollout.py`. This script submits agent source to `/match`.
 
     modal deploy scripts/deploy_modal.py
-    python examples/client_example.py
+    SMASHGYM_URL=https://<workspace>--smashgym-server.modal.run python examples/client_example.py
     python examples/client_example.py --local
 """
 
 import asyncio
+import os
 import sys
 import time
 
 from smashgym.env.client import SmashGymClient, MatchConfig
 
-SERVER_URL = "https://jesterlabs--smashgym-server.modal.run"
-
 
 RANDOM_AGENT = '''
 import random
-from smashgym.env.agent import MeleeAgent
+from smashgym.policy import MeleeAgent
 from smashgym.env.models import DIRECTION, Button
 
 class RandomAgent(MeleeAgent):
@@ -44,7 +43,7 @@ class RandomAgent(MeleeAgent):
 
 AGGRESSIVE_AGENT = '''
 import random
-from smashgym.env.agent import MeleeAgent
+from smashgym.policy import MeleeAgent
 from smashgym.env.models import DIRECTION, Button
 
 class AggressiveAgent(MeleeAgent):
@@ -170,7 +169,9 @@ async def run_vs_cpu_matches(client: SmashGymClient, n: int = 4) -> None:
 
 
 async def main():
-    url = "http://localhost:8000" if "--local" in sys.argv else SERVER_URL
+    url = "http://localhost:8000" if "--local" in sys.argv else os.getenv("SMASHGYM_URL")
+    if not url:
+        raise SystemExit("set SMASHGYM_URL to your server, or pass --local")
     n = int(sys.argv[2]) if len(sys.argv) > 2 else 16
 
     client = SmashGymClient(url)

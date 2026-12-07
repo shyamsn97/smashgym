@@ -60,4 +60,6 @@ def coerce_action(action: MeleeAction | dict[str, Any]) -> MeleeAction:
     for key in ("main_x", "main_y", "c_x", "c_y", "shoulder"):
         if key in data:
             data[key] = float(data[key])
+    if data.get("p2_action") is not None:
+        data["p2_action"] = coerce_action(data["p2_action"])
     return MeleeAction(**data)
